@@ -590,6 +590,22 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 
 }  // namespace
 
+void park_initial_suspend(ThreadHost* th, uint32_t port, uint64_t port_key, ucontext_t* uc, sem_t* ready) {
+  auto* fp = reinterpret_cast<fpsimd_context*>(uc->uc_mcontext.__reserved);
+  if (sizeof(uc->uc_mcontext.__reserved) >= sizeof(*fp)) {
+    fp->head.magic = FPSIMD_MAGIC;
+    fp->head.size = sizeof(*fp);
+  }
+  th->stopped_uc = uc;
+  __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&th->thread_port_key, port_key, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, port, __ATOMIC_RELEASE);
+  if (ready) sem_post(ready);
+  park(th, uc);
+  th->stopped_uc = nullptr;
+}
+
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }

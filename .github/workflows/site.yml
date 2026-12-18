@@ -8,9 +8,6 @@
 name: Site
 
 on:
-  push:
-    branches: [main]
-    paths: ['site/**', 'scripts/build-site.py', '.github/workflows/site.yml']
   workflow_dispatch:
 
 permissions:

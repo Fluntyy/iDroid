@@ -91,6 +91,7 @@ final class Kernel {
         gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
+        if (Device.current(c) == Device.PHONE) StatusLink.start(c);
         AndroidFolder.start(c, Device.current(c));
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).
@@ -121,6 +122,10 @@ final class Kernel {
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
+        if (device == Device.PHONE && !safe && AppSettings.hwVideoDecode(c)) {
+            if (!decoders.contains("--avc-decoder")) decoders.add("--avc-decoder");
+            if (!decoders.contains("--hevc-decoder")) decoders.add("--hevc-decoder");
+        }
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -157,6 +162,10 @@ final class Kernel {
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            if (device == Device.PHONE) {
+                cmd.add("--status-socket");
+                cmd.add(StatusLink.socketPath(c).getPath());
+            }
             Keyboard.bootArguments(cmd);
             MouseState.bootArguments(cmd, Mouse.devices());
             Gamepad.bootArguments(cmd);
@@ -233,22 +242,35 @@ final class Kernel {
         }
         cmd.addAll(gpu);
         if (device == Device.PHONE) {
-            // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
-            // wallpapers the same). Use the resolved scale, including Battery Saver and
-            // command-line overrides. A pre-upgrade installation may have an untracked cache
-            // at either scale.
-            if (cpuDisplay) display = lighter;
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int scale = display == null ? 3 : display.scale;
-            int previous = prefs.getInt("boot-scale", 0);
-            if (previous != scale) {
-                if (PhoneDisplay.refreshScale(root, previous, scale))
-                    prefs.edit().putInt("boot-scale", scale).commit();
-                else Log.w(TAG, "could not refresh MobileGestalt scale");
-            }
-            if (display != null && !extra.contains("--phone-display")) {
-                cmd.add("--phone-display");
-                cmd.add(display.spec());
+            if (AppSettings.dynamicIslandProfile(c) && !extra.contains("--phone-display") && !extra.contains("--panel")) {
+                cmd.add("--panel");
+                cmd.add(AppSettings.panelSpec(c));
+                android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+                int scale = AppSettings.displayScale(c);
+                int previous = prefs.getInt("boot-scale", 0);
+                if (previous != scale) {
+                    if (PhoneDisplay.refreshScale(root, previous, scale))
+                        prefs.edit().putInt("boot-scale", scale).commit();
+                    else Log.w(TAG, "could not refresh MobileGestalt scale");
+                }
+            } else {
+                // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
+                // wallpapers the same). Use the resolved scale, including Battery Saver and
+                // command-line overrides. A pre-upgrade installation may have an untracked cache
+                // at either scale.
+                if (cpuDisplay) display = lighter;
+                android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+                int scale = display == null ? 3 : display.scale;
+                int previous = prefs.getInt("boot-scale", 0);
+                if (previous != scale) {
+                    if (PhoneDisplay.refreshScale(root, previous, scale))
+                        prefs.edit().putInt("boot-scale", scale).commit();
+                    else Log.w(TAG, "could not refresh MobileGestalt scale");
+                }
+                if (display != null && !extra.contains("--phone-display")) {
+                    cmd.add("--phone-display");
+                    cmd.add(display.spec());
+                }
             }
         }
         if (cpuDisplay) {
@@ -310,6 +332,10 @@ final class Kernel {
             if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();
+            }
+            if (device == Device.PHONE) {
+                StatusLink.start(c);
+                StatusLink.refresh();
             }
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;

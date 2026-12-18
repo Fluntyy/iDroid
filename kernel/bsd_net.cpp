@@ -2005,6 +2005,8 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       HostCmsg hc{IPPROTO_IPV6, ltype, sizeof(int)};
       memcpy(hc.payload, &val, sizeof val);
       items.push_back(hc);
+    } else if (level == IPPROTO_IP || level == IPPROTO_IPV6 || level == kDarwinSolSocket) {
+      // Ignore untranslated advisory IP/IPv6/SOL_SOCKET cmsgs so QUIC/Cronet/WhatsApp sendmsg() does not fail with ENOTSUP.
     } else {
       return d::ENOTSUP_;
     }
@@ -2184,6 +2186,29 @@ Sys send_result(int fd, const Address& dst, bool has_dst, bool dgram, long r, si
   return lo_sent(dst, dgram, r, size);
 }
 
+// Without NECP flow registrations, libnetwork/Cronet/CFNetwork retry QUIC path migration
+// indefinitely over UDP:443. Reject external UDP:443 with ENETUNREACH so TLS/TCP/HTTP2 wins.
+bool is_udp_443(int fd, const Address& dst) {
+  if (lo_routed(dst)) return false;
+  uint16_t port = 0;
+  if (dst.storage.ss_family == AF_INET) {
+    port = reinterpret_cast<const sockaddr_in*>(&dst.storage)->sin_port;
+  } else if (dst.storage.ss_family == AF_INET6) {
+    port = reinterpret_cast<const sockaddr_in6*>(&dst.storage)->sin6_port;
+  } else {
+    return false;
+  }
+  if (port != htons(443)) return false;
+  int domain = 0, type = 0;
+  socklen_t len = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) != 0 ||
+      domain != dst.storage.ss_family) {
+    return false;
+  }
+  len = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_DGRAM;
+}
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -2217,6 +2242,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
     } else if (int e = peer.read(h.name, h.name_len)) {
       return Sys::fail(e);
+    } else if (is_udp_443(fd, peer)) {
+      return Sys::fail(d::err(ENETUNREACH));
     } else {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
@@ -3006,6 +3033,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoTimestampMonotonic:
       case kSoTimestampContinuous:
       case kSoTimestampContinuousIos26:
+      case 0x0001:  // SO_DEBUG
+      case 0x1021:  // SO_NKE
+      case 0x1025:  // SO_REUSESHAREUID
+      case 0x1026:  // SO_NOTIFYCONFLICT
+      case 0x1090:  // SO_PRIVILEGED_TRAFFIC_CLASS
+      case 0x1110:  // SO_CFIL_SOCK_ID
+      case 0x1112:  // SO_NUMRCVPKT
+      case 0x1115:  // SO_NETSVC_MARKING_LEVEL (alt)
+      case 0x1118:  // SO_INTCOPROC_ALLOW
+      case 0x1121:  // SO_TRAFFIC_CLASS_STATS
+      case 0x1123: case 0x1124: case 0x1125: case 0x1126:
+      case 0x1130:  // SO_FALLBACK_MODE
+      case 0x1136:  // SO_MAX_PACING_RATE
+      case 0x1137:  // SO_CONNECTION_IDLE
       case kSoNoAddrErr:
       case kSoRestrictions:
       case kSoRandomPort:
@@ -3028,10 +3069,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoDelegatedUuid:
       case kSoNecpClientUuid:
       case kSoNecpListenUuid:
+      case 0x1113:  // SO_NECP_LISTENUUID (alt)
+      case 0x1132:  // SO_MARK_CELLFALLBACK_UUID
         uuid_policy = true;
         break;
       case kSoNpExtensions:
       case kSoNecpAttributes:
+      case 0x1085:  // SO_EXECPATH
+      case 0x1106:  // SO_FLOW_DIVERT_TOKEN
+      case 0x1122:  // SO_POLICY_FAIL_MSG
+      case 0x1133:  // SO_APPLICATION_ID
+      case 0x1135:  // SO_MARK_DOMAIN_INFO_SILENT
         bytes_policy = true;
         break;
       default: known = false; break;
@@ -3101,6 +3149,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 23:  // Darwin IP_STRIPHDR
       case 25:  // Darwin IP_BOUND_IF (one interface)
       case 28:  // Darwin IP_DONTFRAG
+      case 36:  // Darwin IP_TRAFFIC_CLASS
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
@@ -3141,7 +3190,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // TCP_NOPUSH, TCP_NOOPT, TCP_CONNECTIONTIMEOUT, TCP_RXT_CONNDROPTIME, TCP_KEEPALIVE_OFFLOAD,
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
-      case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+      case 0x103: case 0x104: case 0x105: case 0x108: case 0x109: case 0x202: case 0x203:
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -3258,6 +3307,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return mcast_group_option(fd, get, opt == 80, a[3], a[4]);
       default: known = false; break;
     }
+  } else if (level == IPPROTO_UDP && (opt == 1 || opt == 2 || opt == 3)) {
+    if (!get) return Sys::ok();
+    policy = true;
   } else {
     known = false;
   }
@@ -4358,19 +4410,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && ep.srcif != 1 && ep.srcif != kInterfaceIndex) || a[5]) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
-      }
+      if (!e && is_udp_443(fd, dst)) e = d::err(ENETUNREACH);
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         bool done = false;
@@ -4398,6 +4444,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         kevent::socket_connecting(fd);
         *out = Sys::ok();  // PF_SYSTEM control socket
       } else if (e) *out = Sys::fail(e);
+      else if (n != B_bind && is_udp_443(fd, addr)) *out = Sys::fail(d::err(ENETUNREACH));
       else {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
@@ -4478,6 +4525,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
+      if (!e && a[4] && is_udp_443(fd, addr)) e = d::err(ENETUNREACH);
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);

@@ -8,11 +8,6 @@
 name: Cache prune
 
 on:
-  workflow_run:
-    workflows: [APK, GPU patches]
-    types: [completed]
-  schedule:
-    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:

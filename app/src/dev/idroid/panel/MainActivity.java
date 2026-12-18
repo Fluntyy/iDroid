@@ -26,6 +26,9 @@ public final class MainActivity extends Activity {
     static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
+    private static final String STATE_ALLOW_AUTO_PIN = "allow_auto_pin";
+    private static final String STATE_WAS_PINNED = "was_pinned";
+    private static final String STATE_RESUMED_WHILE_UNPINNED = "resumed_while_unpinned";
 
     private final android.os.Handler volumeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Gamepad gamepad = new Gamepad(volumeHandler);
@@ -48,6 +51,7 @@ public final class MainActivity extends Activity {
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
+    private DynamicIslandOverlay islandOverlay;
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
@@ -65,6 +69,16 @@ public final class MainActivity extends Activity {
     private float lastRefreshLiveHz;
     private boolean lastRefreshCapped;
     private int lastDisplayRotationState = -1;
+    private boolean allowAutoPin = true;
+    private boolean wasPinned;
+    private boolean resumedWhileUnpinned;
+    private boolean userLeaving;
+    private boolean gestureLineOverridden;
+    private boolean hadSavedGestureLine;
+    private int savedGestureLine;
+    private boolean refreshRateOverridden;
+    private boolean hadSavedRefreshRate;
+    private int savedRefreshRate;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
@@ -112,6 +126,7 @@ public final class MainActivity extends Activity {
                         if (thermalListener != this) return;
                         thermalStatus = status;
                         syncDisplayRefreshRate();
+                        applyHyperOsRefreshRate();
                     }
                 };
         powerManager.addThermalStatusListener(getMainExecutor(), l);
@@ -223,6 +238,14 @@ public final class MainActivity extends Activity {
         return all;
     }
 
+    /** Phone overlay around the panel: non-interactive iPhone 18 Pro Max Dynamic Island pill. */
+    private android.view.View withDynamicIsland(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        all.addView(islandOverlay = new DynamicIslandOverlay(this, panel));
+        return all;
+    }
+
     /** macOS desktop overlay around the panel: floating IME keyboard + Mac modifier bar. */
     private android.view.View withMacControls(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
@@ -306,6 +329,11 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         visible = self;
+        if (savedInstanceState != null) {
+            allowAutoPin = savedInstanceState.getBoolean(STATE_ALLOW_AUTO_PIN, true);
+            wasPinned = savedInstanceState.getBoolean(STATE_WAS_PINNED, false);
+            resumedWhileUnpinned = savedInstanceState.getBoolean(STATE_RESUMED_WHILE_UNPINNED, false);
+        }
         if (!Device.current(this).wifiBridge()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
@@ -317,11 +345,19 @@ public final class MainActivity extends Activity {
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
+        if (Device.current(this).ios()) StatusLink.start(this);
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
             if (!restart) {
-                runOnUiThread(this::finishAndRemoveTask);
+                runOnUiThread(() -> {
+                    restoreHyperOsGestureBar();
+                    restoreHyperOsRefreshRate();
+                    if (AppSettings.isPinned(this)) {
+                        try { stopLockTask(); } catch (RuntimeException ignored) { }
+                    }
+                    finishAndRemoveTask();
+                });
                 return;
             }
             if (mac) MacExternalDisplay.setLaunchDisplayId(MacExternalDisplay.activityDisplayId(this));
@@ -336,6 +372,7 @@ public final class MainActivity extends Activity {
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
         if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
+        else setRotationAnimationJumpcut();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         audio = getSystemService(android.media.AudioManager.class);
@@ -380,7 +417,10 @@ public final class MainActivity extends Activity {
             // Physical keys must reach dispatchKeyEvent before an Android IME.
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
             if (device == Device.PAD) content = panel.withZoomButton();
-            else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
+            else {
+                View phoneView = withDynamicIsland(panel);
+                content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(phoneView) : phoneView;
+            }
         }
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -660,6 +700,14 @@ public final class MainActivity extends Activity {
         gamepad.focus(focused);
     }
 
+    private void setRotationAnimationJumpcut() {
+        WindowManager.LayoutParams attrs = getWindow().getAttributes();
+        if (attrs.rotationAnimation != WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT) {
+            attrs.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
+            getWindow().setAttributes(attrs);
+        }
+    }
+
     /** Draws into the display cutout so the iOS status bar renders edge-to-edge. */
     @android.annotation.TargetApi(28)
     private void configureDisplayCutout() {
@@ -667,6 +715,7 @@ public final class MainActivity extends Activity {
         attrs.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
                 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        attrs.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
         getWindow().setAttributes(attrs);
     }
 
@@ -697,7 +746,7 @@ public final class MainActivity extends Activity {
 
     /** The panel in a container padded by the navigation bar while it is kept shown. */
     @android.annotation.TargetApi(30)
-    private View aboveNavigationBar(PanelView panel) {
+    private View aboveNavigationBar(View panel) {
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(0xff000000);
         root.addView(panel);
@@ -837,10 +886,151 @@ public final class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
+        userLeaving = true;
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
         try { enterPictureInPictureMode(pipParams()); }
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
+    }
+
+    private boolean isKeyguardLocked() {
+        android.app.KeyguardManager km = getSystemService(android.app.KeyguardManager.class);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    private void syncPinState() {
+        if (AppSettings.isPinned(this)) {
+            wasPinned = true;
+            resumedWhileUnpinned = false;
+            userLeaving = false;
+            allowAutoPin = false;
+            return;
+        }
+        if (wasPinned) {
+            wasPinned = false;
+            allowAutoPin = false;
+        }
+    }
+
+    private void maybePinOnStartup() {
+        syncPinState();
+        if (!allowAutoPin || !AppSettings.pinOnStartup(this) || AppSettings.isPinned(this)
+                || isFinishing() || isDestroyed() || !hasWindowFocus() || isInMultiWindowMode()
+                || isInPictureInPictureMode() || isKeyguardLocked()) {
+            return;
+        }
+        allowAutoPin = false;
+        resumedWhileUnpinned = false;
+        try {
+            startLockTask();
+        } catch (RuntimeException ignored) {
+        }
+        applyImmersiveMode();
+        applyHyperOsGestureBar();
+        applyHyperOsRefreshRate();
+        if (AppSettings.isPinned(this)) {
+            wasPinned = true;
+        }
+    }
+
+    private boolean hasSecureSettingsPermission() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Hide HyperOS's bottom gesture indicator while iDroid is active and focused, if permitted. */
+    private void applyHyperOsGestureBar() {
+        if (!AppSettings.hideGestureLine(this)) {
+            restoreHyperOsGestureBar();
+            return;
+        }
+        if (!resumed || !hasWindowFocus() || isInMultiWindowMode() || isInPictureInPictureMode()
+                || !hasSecureSettingsPermission()) {
+            return;
+        }
+        try {
+            android.content.ContentResolver cr = getContentResolver();
+            int cur = android.provider.Settings.Global.getInt(cr, "hide_gesture_line", 0);
+            if (!gestureLineOverridden) {
+                savedGestureLine = cur;
+                hadSavedGestureLine = true;
+                gestureLineOverridden = true;
+            }
+            if (cur != 1) {
+                android.provider.Settings.Global.putInt(cr, "hide_gesture_line", 1);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void restoreHyperOsGestureBar() {
+        if (!gestureLineOverridden || !hadSavedGestureLine) return;
+        gestureLineOverridden = false;
+        hadSavedGestureLine = false;
+        if (!hasSecureSettingsPermission()) return;
+        try {
+            if (savedGestureLine != 1) {
+                android.provider.Settings.Global.putInt(getContentResolver(), "hide_gesture_line", savedGestureLine);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Temporarily lift HyperOS's per-app 60 Hz cap while focused on 90/120 Hz displays in AUTO mode. */
+    private void applyHyperOsRefreshRate() {
+        if (Gpu.RefreshMode.current(this) != Gpu.RefreshMode.AUTO || isDisplayRateCapped()) {
+            WindowManager.LayoutParams attrs = getWindow().getAttributes();
+            if (attrs.preferredDisplayModeId != 0) {
+                attrs.preferredDisplayModeId = 0;
+                attrs.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
+                getWindow().setAttributes(attrs);
+            }
+            restoreHyperOsRefreshRate();
+            return;
+        }
+        if (!resumed || !hasWindowFocus() || isInMultiWindowMode() || isInPictureInPictureMode()
+                || !hasSecureSettingsPermission()) {
+            return;
+        }
+        try {
+            android.content.ContentResolver cr = getContentResolver();
+            int userHz = android.provider.Settings.System.getInt(
+                    cr, "user_refresh_rate",
+                    android.provider.Settings.Secure.getInt(cr, "user_refresh_rate", 0));
+            int peakHz = Math.round(android.provider.Settings.System.getFloat(cr, "peak_refresh_rate", 0f));
+            int targetHz = Math.max(userHz, peakHz);
+            if (targetHz < 90) return;
+            int cur = android.provider.Settings.Secure.getInt(cr, "miui_refresh_rate", -1);
+            if (cur > 0 && cur < targetHz) {
+                if (!refreshRateOverridden) {
+                    savedRefreshRate = cur;
+                    hadSavedRefreshRate = true;
+                    refreshRateOverridden = true;
+                }
+                android.provider.Settings.Secure.putInt(cr, "miui_refresh_rate", targetHz);
+                try {
+                    android.provider.Settings.System.putInt(cr, "miui_refresh_rate", targetHz);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void restoreHyperOsRefreshRate() {
+        if (!refreshRateOverridden || !hadSavedRefreshRate) return;
+        refreshRateOverridden = false;
+        hadSavedRefreshRate = false;
+        if (!hasSecureSettingsPermission()) return;
+        try {
+            android.provider.Settings.Secure.putInt(getContentResolver(), "miui_refresh_rate", savedRefreshRate);
+            try {
+                android.provider.Settings.System.putInt(getContentResolver(), "miui_refresh_rate", savedRefreshRate);
+            } catch (Throwable ignored) {
+            }
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private void openCameraLink() {
@@ -860,6 +1050,9 @@ public final class MainActivity extends Activity {
 
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        if (AppSettings.lockAndroidPortrait(this)) {
+            orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        }
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
             panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -954,6 +1147,8 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        userLeaving = false;
+        syncPinState();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncMacDisplay();
@@ -970,8 +1165,16 @@ public final class MainActivity extends Activity {
             openCameraLink();
         }
         updatePip();
+        syncRequestedOrientation();
         applyPanelBrightness();
         applyImmersiveMode();
+        applyHyperOsGestureBar();
+        applyHyperOsRefreshRate();
+        maybePinOnStartup();
+        if (!AppSettings.isPinned(this) && !isKeyguardLocked()) {
+            resumedWhileUnpinned = true;
+        }
+        if (islandOverlay != null) islandOverlay.invalidate();
         syncPerformanceOverlay(isInPictureInPictureMode());
     }
 
@@ -979,6 +1182,9 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(android.os.Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
+        out.putBoolean(STATE_ALLOW_AUTO_PIN, allowAutoPin);
+        out.putBoolean(STATE_WAS_PINNED, wasPinned);
+        out.putBoolean(STATE_RESUMED_WHILE_UNPINNED, resumedWhileUnpinned);
     }
 
     @Override
@@ -992,6 +1198,8 @@ public final class MainActivity extends Activity {
         if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        restoreHyperOsGestureBar();
+        restoreHyperOsRefreshRate();
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
@@ -1025,11 +1233,16 @@ public final class MainActivity extends Activity {
                 quickActions.show();
             }
             applyImmersiveMode();
+            applyHyperOsGestureBar();
+            applyHyperOsRefreshRate();
+            maybePinOnStartup();
         } else {
             returnKey.cancel();
             volumeKeys.cancel();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
+            restoreHyperOsGestureBar();
+            restoreHyperOsRefreshRate();
         }
     }
 
@@ -1161,6 +1374,7 @@ public final class MainActivity extends Activity {
         public void onReceive(android.content.Context context, android.content.Intent intent) {
             powerSave = powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
+            applyHyperOsRefreshRate();
         }
     };
 
@@ -1349,6 +1563,17 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        syncPinState();
+        restoreHyperOsGestureBar();
+        restoreHyperOsRefreshRate();
+        android.os.PowerManager pm = powerManager;
+        boolean interactive = pm == null || pm.isInteractive();
+        if (resumedWhileUnpinned && userLeaving && interactive && !isKeyguardLocked()
+                && !AppSettings.isPinned(this) && !wasPinned && !isChangingConfigurations()) {
+            allowAutoPin = true;
+            resumedWhileUnpinned = false;
+        }
+        userLeaving = false;
         bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
@@ -1393,6 +1618,8 @@ public final class MainActivity extends Activity {
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (camera != null) { camera.close(); camera = null; }
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
+        restoreHyperOsGestureBar();
+        restoreHyperOsRefreshRate();
         super.onDestroy();
     }
 }

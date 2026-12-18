@@ -3771,3 +3771,89 @@ func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
 		t.Fatal("airportd lost its IO80211Controller LaunchEvents")
 	}
 }
+
+func TestMobileGestaltProfile(t *testing.T) {
+	root := t.TempDir()
+	mgDir := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches")
+	if err := os.MkdirAll(mgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgPath := filepath.Join(mgDir, "com.apple.MobileGestalt.plist")
+	if err := writePlist(mgPath, map[string]any{
+		"CacheExtra": map[string]any{
+			"oPeik/9e8lQWMszEjbPzng": map[string]any{
+				"ArtworkDeviceSubType":            uint64(2532),
+				"ArtworkDeviceProductDescription": "iPhone 14",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMobileGestaltProfile(root, "1320x2868"); err != nil {
+		t.Fatalf("apply 1320x2868: %v", err)
+	}
+	raw, err := os.ReadFile(mgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	ce := doc["CacheExtra"].(map[string]any)
+	if ce["YlEtTtHlNesRBMal1CqRaA"] != uint64(1) {
+		t.Errorf("Dynamic Island capability missing: %#v", ce["YlEtTtHlNesRBMal1CqRaA"])
+	}
+	traits := ce["oPeik/9e8lQWMszEjbPzng"].(map[string]any)
+	if traits["ArtworkDeviceSubType"] != uint64(2868) || traits["ArtworkDeviceProductDescription"] != "iPhone 18 Pro Max" {
+		t.Errorf("unexpected artwork traits: %#v", traits)
+	}
+	stamp, _ := os.ReadFile(filepath.Join(root, "System/Library/xpc/.panel.profile"))
+	if string(stamp) != "1320x2868"+panelProfileStampSuffix {
+		t.Errorf("unexpected profile stamp: %q", stamp)
+	}
+	if err := applyMobileGestaltProfile(root, "880x1912"); err != nil {
+		t.Fatalf("apply 880x1912: %v", err)
+	}
+	raw, _ = os.ReadFile(mgPath)
+	_, _ = plist.Unmarshal(raw, &doc)
+	ce = doc["CacheExtra"].(map[string]any)
+	traits = ce["oPeik/9e8lQWMszEjbPzng"].(map[string]any)
+	if ce["YlEtTtHlNesRBMal1CqRaA"] != uint64(1) || traits["ArtworkDeviceSubType"] != uint64(2868) || traits["ArtworkDeviceScaleFactor"] != uint64(2) {
+		t.Errorf("unexpected 2x Dynamic Island traits: %#v (cap=%#v)", traits, ce["YlEtTtHlNesRBMal1CqRaA"])
+	}
+	if err := applyMobileGestaltProfile(root, "1170x2532"); err != nil {
+		t.Fatalf("revert 1170x2532: %v", err)
+	}
+	raw, _ = os.ReadFile(mgPath)
+	_, _ = plist.Unmarshal(raw, &doc)
+	ce = doc["CacheExtra"].(map[string]any)
+	if _, ok := ce["YlEtTtHlNesRBMal1CqRaA"]; ok {
+		t.Errorf("Dynamic Island key still present after reverting to 1170x2532")
+	}
+
+	// Self-heal if MobileGestalt.plist is regenerated without YlEtTtHlNesRBMal1CqRaA while
+	// .panel.profile already carries the Dynamic Island stamp.
+	if err := applyMobileGestaltProfile(root, "1320x2868"); err != nil {
+		t.Fatalf("reapply 1320x2868: %v", err)
+	}
+	if err := writePlist(mgPath, map[string]any{
+		"CacheExtra": map[string]any{
+			"oPeik/9e8lQWMszEjbPzng": map[string]any{
+				"ArtworkDeviceSubType":            uint64(2532),
+				"ArtworkDeviceProductDescription": "iPhone 14",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMobileGestaltProfile(root, "1320x2868"); err != nil {
+		t.Fatalf("self-heal 1320x2868: %v", err)
+	}
+	raw, _ = os.ReadFile(mgPath)
+	_, _ = plist.Unmarshal(raw, &doc)
+	ce = doc["CacheExtra"].(map[string]any)
+	if ce["YlEtTtHlNesRBMal1CqRaA"] != uint64(1) {
+		t.Errorf("Dynamic Island capability missing after MobileGestalt regeneration: %#v", ce["YlEtTtHlNesRBMal1CqRaA"])
+	}
+}

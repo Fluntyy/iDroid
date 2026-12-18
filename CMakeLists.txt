@@ -64,6 +64,7 @@ add_executable(ikernel
   kernel/torch.cpp
   kernel/wifi.cpp
   kernel/hostlink.cpp
+  kernel/status.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )

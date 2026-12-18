@@ -218,6 +218,8 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.PHONE && AppSettings.dynamicIslandProfile(c)) {
+                    Collections.addAll(cmd, "--mode", AppSettings.panelMode(c));
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {

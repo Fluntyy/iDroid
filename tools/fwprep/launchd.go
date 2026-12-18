@@ -3,14 +3,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -20,6 +24,8 @@ import (
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
 const launchdPruneVersion = "p1-2-v31\n"
+
+const panelProfileStampSuffix = ":v3\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -748,6 +754,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const statusJobKey = "/System/Library/LaunchDaemons/dev.idroid.statusd.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -772,18 +779,19 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+// Bump whenever installerJob, locationJob, statusJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, statusErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-statusd"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t status=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, statusErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -878,13 +886,162 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-statusd"))
+	if err == nil {
+		statusJob := map[string]any{
+			"Label":            "dev.idroid.statusd",
+			"ProgramArguments": []any{"/usr/libexec/idroid-statusd"},
+			"UserName":         "mobile",
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+			"ProcessType":      "Background",
+		}
+		changed = changed || !reflect.DeepEqual(lds[statusJobKey], statusJob)
+		lds[statusJobKey] = statusJob
+	} else if os.IsNotExist(err) && lds[statusJobKey] != nil {
+		delete(lds, statusJobKey)
+		changed = true
+	}
 	return changed
+}
+
+// applyMobileGestaltProfile updates CacheExtra display geometry, Dynamic Island
+// capability, artwork traits, and IOMobileGraphicsFamily canvas dimensions to match the
+// requested panel profile ("1320x2868" / "880x1912" for 6.9-inch iPhone 18 Pro Max Dynamic Island
+// layout or "1170x2532" for iPhone 14), leaving ProductType/BoardId/ChipId and CacheData
+// intact for activation and bundle compatibility.
+func applyMobileGestaltProfile(root, panel string) error {
+	if panel == "" {
+		return nil
+	}
+	parts := strings.Split(panel, "x")
+	if len(parts) != 2 {
+		return nil
+	}
+	w, err1 := strconv.ParseUint(parts[0], 10, 32)
+	h, err2 := strconv.ParseUint(parts[1], 10, 32)
+	if err1 != nil || err2 != nil || w < 320 || h < 480 {
+		return nil
+	}
+	isDynamicIsland := (w == 1320 && h == 2868) || (w == 880 && h == 1912)
+	wantStamp := panel + panelProfileStampSuffix
+	stampPath := filepath.Join(root, "System/Library/xpc/.panel.profile")
+	mgPath := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")
+	raw, err := os.ReadFile(mgPath)
+	if b, serr := os.ReadFile(stampPath); serr == nil && string(b) == wantStamp {
+		if !isDynamicIsland || os.IsNotExist(err) || (err == nil && bytes.Contains(raw, []byte("YlEtTtHlNesRBMal1CqRaA"))) {
+			return nil
+		}
+	}
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read MobileGestalt.plist: %w", err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal MobileGestalt.plist: %w", err)
+	}
+	ce, ok := doc["CacheExtra"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	subType := uint64(h)
+	productDesc := "iPhone 14"
+	dynamicMode := "0"
+	scaleFactor := uint64(3)
+	ppi := uint32(460)
+	scaleFloat := uint32(0x40400000) // 3.0f
+	if isDynamicIsland {
+		subType = 2868
+		productDesc = "iPhone 18 Pro Max"
+		dynamicMode = "1"
+		ce["YlEtTtHlNesRBMal1CqRaA"] = uint64(1)
+		if w == 880 {
+			scaleFactor = 2
+			ppi = 307
+			scaleFloat = 0x40000000 // 2.0f
+		}
+	} else {
+		delete(ce, "YlEtTtHlNesRBMal1CqRaA")
+	}
+	traits, ok := ce["oPeik/9e8lQWMszEjbPzng"].(map[string]any)
+	if !ok {
+		traits = map[string]any{}
+		ce["oPeik/9e8lQWMszEjbPzng"] = traits
+	}
+	traits["ArtworkDeviceSubType"] = subType
+	traits["ArtworkDeviceProductDescription"] = productDesc
+	traits["ArtworkDynamicDisplayMode"] = dynamicMode
+	if isDynamicIsland {
+		traits["ArtworkDeviceScaleFactor"] = scaleFactor
+	} else {
+		delete(traits, "ArtworkDeviceScaleFactor")
+	}
+	if dimRaw, ok := ce["oBbtJ8x+s1q0OkaiocPuog"].([]byte); ok && len(dimRaw) >= 12 {
+		updated := make([]byte, len(dimRaw))
+		copy(updated, dimRaw)
+		binary.LittleEndian.PutUint32(updated[0:4], uint32(w))
+		binary.LittleEndian.PutUint32(updated[4:8], uint32(h))
+		binary.LittleEndian.PutUint32(updated[8:12], ppi)
+		if len(updated) >= 16 {
+			binary.LittleEndian.PutUint32(updated[12:16], scaleFloat)
+		}
+		ce["oBbtJ8x+s1q0OkaiocPuog"] = updated
+	} else {
+		buf := make([]byte, 24)
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(w))
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(h))
+		binary.LittleEndian.PutUint32(buf[8:12], ppi)
+		binary.LittleEndian.PutUint32(buf[12:16], scaleFloat)
+		copy(buf[16:], []byte{0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00})
+		ce["oBbtJ8x+s1q0OkaiocPuog"] = buf
+	}
+	fbuf := make([]byte, 16)
+	binary.LittleEndian.PutUint64(fbuf[0:8], math.Float64bits(float64(w)))
+	binary.LittleEndian.PutUint64(fbuf[8:16], math.Float64bits(float64(h)))
+	ce["ybGkijAwLTwevankfVzsDQ"] = fbuf
+	ce["Z/dqyWS6OZTRy10UcmUAhw"] = productDesc
+	ce["bbtR9jQx50Fv5Af/affNtA"] = productDesc
+
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("marshal MobileGestalt.plist: %w", err)
+	}
+	if err := writeFileAtomic(mgPath, out); err != nil {
+		return fmt.Errorf("write MobileGestalt.plist: %w", err)
+	}
+
+	gfxPlist := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist")
+	if isDynamicIsland {
+		if err := os.MkdirAll(filepath.Dir(gfxPlist), 0o755); err != nil {
+			return err
+		}
+		if err := writePlist(gfxPlist, map[string]any{
+			"canvas_width":  uint64(w),
+			"canvas_height": uint64(h),
+		}); err != nil {
+			return err
+		}
+	} else {
+		_ = os.Remove(gfxPlist)
+	}
+
+	_ = os.RemoveAll(filepath.Join(root, "private/var/mobile/Library/Caches/MappedImageCache/Wallpaper"))
+	_ = os.RemoveAll(filepath.Join(root, "private/var/mobile/Library/SplashBoard/Snapshots"))
+	_ = os.RemoveAll(filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.chronod/Library/Caches"))
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	panel := fl.String("panel", "", "panel WxH")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -970,8 +1127,18 @@ func jobCmd(args []string) (result error) {
 	if stageErr != nil || jobErr != nil || packagesErr != nil {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
+	if !isWatch(*root) {
+		if err := applyMobileGestaltProfile(*root, *panel); err != nil {
+			return err
+		}
+	}
 	if err := refreshCachePatches(*root); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
+	}
+	if !isWatch(*root) {
+		if err := repairCorruptIconCache(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot check icon cache: %v\n", err)
+		}
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))

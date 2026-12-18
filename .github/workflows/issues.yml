@@ -61,12 +61,6 @@
 name: Issues
 
 on:
-  issues:
-    types: [opened, edited, reopened]
-  release:
-    types: [published]
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       issue_number:

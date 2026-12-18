@@ -931,6 +931,9 @@ public final class SettingsActivity extends Activity {
                             + searchTranslations(R.string.settings_island_island,
                                     R.string.settings_island_notch, R.string.settings_island_off),
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.settings_dynamic_island,
+                    "dynamic island 18 pro max 1320 2868 profile 灵动岛 分辨率", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
             String islandTitle = getString(R.string.settings_island);
             for (int cutoutRes : new int[] {R.string.settings_island_off,
                     R.string.settings_island_island, R.string.settings_island_notch}) {
@@ -1032,6 +1035,15 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.stop_on_remove,
                         "recent tasks swipe close 最近任务 划掉 关闭", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_pin_startup,
+                        "pin app startup lock task screen pinning 固定应用 屏幕固定", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_hide_gesture_bar,
+                        "hide hyperos gesture bar indicator 隐藏 手势条 指示条", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_lock_android_portrait,
+                        "lock android rotation portrait landscape orientation 锁定 安卓 竖屏 旋转", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
             }
             if (current == Device.PAD) {
                 indexSetting(R.string.settings_pad_zoom,
@@ -1085,6 +1097,9 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_camera,
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_hw_video_decode,
+                        "hardware video decode mediacodec h264 hevc avc instagram playback 硬件 视频 解码 播放",
+                        Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
                 android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
                 if (prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
                     indexSetting(R.string.camera_wide,
@@ -1399,7 +1414,10 @@ public final class SettingsActivity extends Activity {
             LinearLayout screen = group(getString(R.string.phone_display));
             phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), qualityLabel(display),
+            String quality = AppSettings.dynamicIslandProfile(this)
+                    ? display.scale + "× · " + AppSettings.panelMode(this)
+                    : qualityLabel(display);
+            row(screen, getString(R.string.phone_quality), quality,
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -1422,6 +1440,13 @@ public final class SettingsActivity extends Activity {
                 });
             });
             ui.footer(cutoutGroup, getString(R.string.settings_island_note));
+            boolean islandOn = AppSettings.dynamicIslandProfile(this);
+            ui.switchRow(group(null), getString(R.string.settings_dynamic_island),
+                    getString(islandOn ? R.string.settings_dynamic_island_on : R.string.settings_dynamic_island_off),
+                    islandOn, (button, checked) -> {
+                        AppSettings.setDynamicIslandProfile(this, checked);
+                        button.post(this::render);
+                    });
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -1554,6 +1579,34 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
                     (button, checked) -> prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply());
+            boolean pinOn = AppSettings.pinOnStartup(this);
+            ui.switchRow(g, getString(R.string.settings_pin_startup),
+                    getString(pinOn ? R.string.settings_pin_startup_on : R.string.settings_pin_startup_off),
+                    pinOn, (button, checked) -> {
+                        AppSettings.setPinOnStartup(this, checked);
+                        button.post(this::render);
+                    });
+            boolean hideBarOn = AppSettings.hideGestureLine(this);
+            boolean hasSecureWrite = Build.VERSION.SDK_INT < 23
+                    || checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            String hideBarDetail = !hasSecureWrite
+                    ? getString(R.string.settings_hide_gesture_bar_adb)
+                    : getString(hideBarOn ? R.string.settings_hide_gesture_bar_on : R.string.settings_hide_gesture_bar_off);
+            ui.switchRow(g, getString(R.string.settings_hide_gesture_bar), hideBarDetail, hideBarOn,
+                    (button, checked) -> {
+                        AppSettings.setHideGestureLine(this, checked);
+                        button.post(this::render);
+                    });
+            boolean lockPortraitOn = AppSettings.lockAndroidPortrait(this);
+            ui.switchRow(g, getString(R.string.settings_lock_android_portrait),
+                    getString(lockPortraitOn
+                            ? R.string.settings_lock_android_portrait_on
+                            : R.string.settings_lock_android_portrait_off),
+                    lockPortraitOn, (button, checked) -> {
+                        AppSettings.setLockAndroidPortrait(this, checked);
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1621,6 +1674,15 @@ public final class SettingsActivity extends Activity {
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
+            boolean hwDecodeOn = AppSettings.hwVideoDecode(this);
+            ui.switchRow(g, getString(R.string.settings_hw_video_decode),
+                    getString(hwDecodeOn
+                            ? R.string.settings_hw_video_decode_on
+                            : R.string.settings_hw_video_decode_off),
+                    hwDecodeOn, (button, checked) -> {
+                        AppSettings.setHwVideoDecode(this, checked);
+                        button.post(this::render);
+                    });
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
             ui.switchRow(g, getString(R.string.mic_input),

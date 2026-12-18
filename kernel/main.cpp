@@ -41,6 +41,7 @@
 #include "iokit.h"
 #include "sandbox.h"
 #include "shm.h"
+#include "status.h"
 #include "proc.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -60,7 +61,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--status-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  const char* status_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
   const char* envs[64];
@@ -164,6 +166,7 @@ int main(int argc, char** argv) {
         iokit::g_panel_width = pw;
         iokit::g_panel_height = ph;
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
+        if (pw == 880 && ph == 1912) identity::set_display_scale(2);
       }
     }
     else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
@@ -174,6 +177,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--status-socket") && i + 1 < argc) status_socket = argv[++i];
     else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
              i + 6 < argc) {
       bool mouse = !strcmp(argv[i], "--mouse"), pad = !strcmp(argv[i], "--gamepad");
@@ -288,8 +292,10 @@ int main(int argc, char** argv) {
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
     // dropped when the display differs from the last boot's, recorded beside the root.
     const auto& phone = identity::get();
+    const uint32_t mode_w = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const uint32_t mode_h = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", mode_w, mode_h,
              identity::display_scale());
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
@@ -343,6 +349,7 @@ int main(int argc, char** argv) {
   sensors::init();  // the same for location fixes
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
+  status::init();
   if (wifi_socket) wifi::enable();
   // Start host link listeners before the rest of kernel setup so Android providers
   // connect and send their initial reports while IOKit, IPC, GPU, and VM initialize.
@@ -350,6 +357,7 @@ int main(int argc, char** argv) {
   if (wait_battery) battery::enable();
   const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  if (status_socket) hostlink::serve_status(status_socket);
   iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.

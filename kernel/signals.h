@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <pthread.h>
+#include <semaphore.h>
 #include <ucontext.h>
 
 namespace idroid {
@@ -149,6 +150,9 @@ void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
+// Holds a newly spawned PTHREAD_START_SUSPENDED thread with stopped_uc/stopped=1
+// before publishing its thread_port and waking `ready`, avoiding thread_get_state races.
+void park_initial_suspend(ThreadHost* th, uint32_t port, uint64_t port_key, ucontext_t* uc, sem_t* ready);
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);

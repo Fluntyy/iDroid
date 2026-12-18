@@ -194,6 +194,11 @@ void serve_wifi_client(int fd);
 void wifi_before_fork();
 void wifi_after_fork(bool child);
 
+// Serves the host cellular/Wi-Fi status bar link from the first process.
+bool serve_status(const char* path);
+void status_before_fork();
+void status_after_fork(bool child);
+
 // Internal poll-loop state for the torch link (exposed for host unit testing).
 struct TorchSession {
   int ls = -1;

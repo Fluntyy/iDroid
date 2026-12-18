@@ -71,9 +71,9 @@ final class VideoDecoderLink implements Closeable {
         if (requested.isEmpty()) return null;
         VideoDecoderLink link = listen(home, mac);
         if (link != null) {
-            // macOS queries VT's hardware registrations before creating
-            // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            // Query codec hardware registrations before publishing flags to the guest
+            // so unsupported codecs remain on the software path.
+            requested.removeIf(flag -> !link.supportsFlag(flag));
             if (requested.isEmpty()) {
                 link.close();
                 return null;
@@ -154,7 +154,9 @@ final class VideoDecoderLink implements Closeable {
                     // The macOS wallpaper player prepares the next loop while
                     // the current one is still playing. Never queue a new
                     // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // Allow up to 4 concurrent hardware decoder sessions on Phone so Feed/Reels
+                    // pre-buffering never pushes active video onto software decoding.
+                    if (closed || current.size() >= (mac ? 2 : 4)) {
                         peer.close();
                         continue;
                     }
