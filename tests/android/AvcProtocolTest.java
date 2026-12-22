@@ -458,29 +458,36 @@ public final class AvcProtocolTest {
     private static void overlap() {
         AvcProtocol.Player first = new AvcProtocol.Player(AvcProtocol.HEVC, 4);
         AvcProtocol.Player next = new AvcProtocol.Player(AvcProtocol.HEVC, 3);
+        AvcProtocol.Player third = new AvcProtocol.Player(AvcProtocol.HEVC, 4);
         AvcProtocol.Player avc = new AvcProtocol.Player(AvcProtocol.AVC, 3);
         java.util.List<AvcProtocol.Player> pair = Arrays.asList(first, next);
+        java.util.List<AvcProtocol.Player> trio = Arrays.asList(first, next, third);
+        // Empty, single-codec, mixed AVC+HEVC overlap, and per-codec instance limits.
         if (AvcProtocol.offer(0x83, false, Arrays.asList(), 2000) != 0x83
-                || AvcProtocol.offer(0x83, false, Arrays.asList(avc), 2000) != 0x81
-                || AvcProtocol.offer(0x83, false, Arrays.asList(first), 2000) != 0x82
-                || AvcProtocol.offer(0x81, false, Arrays.asList(first), 2000) != 0
-                || AvcProtocol.offer(0x83, false, Arrays.asList(new AvcProtocol.Player(1, 1)), 2000) != 0
-                || AvcProtocol.offer(0x83, false, pair, 2000) != 0)
-            throw new AssertionError("component admission");
-        first.waitingSince = 1000;
-        if (AvcProtocol.offer(0x83, false, pair, 1999) != 0
-                || AvcProtocol.offer(0x83, false, pair, 2000) != 0x82
-                || AvcProtocol.offer(0x83, false, Arrays.asList(next, first), 2000) != 0x82
-                || AvcProtocol.offer(0x83, false, Arrays.asList(first, avc), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(avc), 2000) != 0x83
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first), 2000) != 0x83
+                || AvcProtocol.offer(0x81, false, Arrays.asList(first), 2000) != 0x81
+                || AvcProtocol.offer(0x83, false, Arrays.asList(new AvcProtocol.Player(AvcProtocol.AVC, 1)), 2000) != 0x82
+                || AvcProtocol.offer(0x81, false, Arrays.asList(new AvcProtocol.Player(AvcProtocol.AVC, 1)), 2000) != 0
+                || AvcProtocol.offer(0x83, false, pair, 2000) != 0x83
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, avc), 2000) != 0x83
                 || AvcProtocol.offer(0x83, false, Arrays.asList(first, null), 2000) != 0
-                || AvcProtocol.offer(0x83, false, Arrays.asList(first, new AvcProtocol.Player(2, 2)), 2000) != 0
-                || AvcProtocol.offer(0x83, false, Arrays.asList(first, next, next), 2000) != 0)
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, new AvcProtocol.Player(AvcProtocol.HEVC, 2)), 2000) != 0x81
+                || AvcProtocol.offer(0x83, false, trio, 2000) != 0)
+            throw new AssertionError("component admission");
+        // 4th slot opens only once at least one active player has been idle >= 500 ms.
+        first.waitingSince = 1500;
+        if (AvcProtocol.offer(0x83, false, trio, 1999) != 0
+                || AvcProtocol.offer(0x83, false, trio, 2000) != 0x81
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, next, avc), 2000) != 0x83
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, next, third, avc), 2000) != 0
+                || AvcProtocol.offer(0x83, false, Arrays.asList(first, next, third, null), 2000) != 0)
             throw new AssertionError("paused player handoff");
         if (AvcProtocol.offer(0xc7, true, pair, 2000) != 0
                 || AvcProtocol.offer(0xc7, true, Arrays.asList(first), 2000) != 0xc7)
             throw new AssertionError("macOS session limits");
         first.waitingSince = 0;
-        if (AvcProtocol.offer(0x83, false, pair, 3000) != 0)
+        if (AvcProtocol.offer(0x83, false, trio, 3000) != 0)
             throw new AssertionError("resumed player");
 
         // A preloaded player can finish configuration but receive no
@@ -490,7 +497,7 @@ public final class AvcProtocolTest {
         preload.waitingSince = 100;
         for (long now : new long[]{14000, 24000, 27000}) {
             next.waitingSince = now - 22;
-            if (AvcProtocol.offer(0x83, false, Arrays.asList(preload, next), now) != 0x82
+            if (AvcProtocol.offer(0x83, false, Arrays.asList(preload, next), now) != 0x83
                     || AvcProtocol.offer(0x83, false, Arrays.asList(preload, next, null), now) != 0)
                 throw new AssertionError("preload during player switch");
         }

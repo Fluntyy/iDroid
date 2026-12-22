@@ -3,14 +3,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -997,27 +1001,147 @@ func carPlayPhone(root string) bool {
 	return false
 }
 
-// cleanupLegacyPanelProfile removes the obsolete forced 1320x2868/18-Pro-Max overrides left by
-// older fork builds so upstream native --phone-display and --dynamic-island always take over.
-func cleanupLegacyPanelProfile(root string) error {
-	stamp := filepath.Join(root, "System/Library/xpc/.panel.profile")
-	if _, err := os.Stat(stamp); err != nil {
-		if os.IsNotExist(err) {
-			return nil
+// applyMobileGestaltProfile updates MobileGestalt's CacheExtra display geometry, Dynamic Island
+// capability, artwork traits, marketing name ("iPhone 18 Pro Max"), IOMobileGraphicsFamily canvas
+// dimensions, and ../display-mode (so kernel/main.cpp keeps the patched plist on Boot 1).
+// When the requested panel/island combo is not 18 Pro Max, it removes any prior 18 Pro Max
+// overrides so iOS cleanly regenerates MobileGestalt for the chosen mode.
+func applyMobileGestaltProfile(root, panelSpec string, islandActive bool) error {
+	if panelSpec == "" {
+		return nil
+	}
+	spec := strings.TrimSpace(panelSpec)
+	scale := uint64(0)
+	if size, sc, ok := strings.Cut(spec, "@"); ok {
+		spec = size
+		if parsed, err := strconv.ParseUint(sc, 10, 32); err == nil && (parsed == 2 || parsed == 3) {
+			scale = parsed
 		}
+	}
+	parts := strings.Split(spec, "x")
+	if len(parts) != 2 {
+		return nil
+	}
+	w, err1 := strconv.ParseUint(parts[0], 10, 32)
+	h, err2 := strconv.ParseUint(parts[1], 10, 32)
+	if err1 != nil || err2 != nil || w < 320 || h < 480 {
+		return nil
+	}
+	if scale == 0 {
+		if w == 880 {
+			scale = 2
+		} else {
+			scale = 3
+		}
+	}
+	is18ProMax := islandActive && ((w == 1320 && h == 2868) || (w == 880 && h == 1912))
+	stampPath := filepath.Join(root, "System/Library/xpc/.panel.profile")
+	mgPath := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")
+	gfxPlist := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist")
+	displayModePath := filepath.Join(filepath.Dir(root), "display-mode")
+
+	if !is18ProMax {
+		for _, p := range []string{gfxPlist, stampPath} {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		if raw, err := os.ReadFile(mgPath); err == nil && bytes.Contains(raw, []byte("iPhone 18 Pro Max")) {
+			if err := os.Remove(mgPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(gfxPlist), 0o755); err != nil {
 		return err
 	}
-	targets := []string{
-		stamp,
-		filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist"),
-		filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"),
+	if err := writePlist(gfxPlist, map[string]any{
+		"canvas_width":  uint64(w),
+		"canvas_height": uint64(h),
+	}); err != nil {
+		return err
 	}
-	for _, p := range targets {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return err
+
+	wantMode := fmt.Sprintf("%dx%d@%d island\n", w, h, scale)
+	wantStamp := fmt.Sprintf("%dx%d@%d-18pm-v2\n", w, h, scale)
+	raw, err := os.ReadFile(mgPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read MobileGestalt.plist: %w", err)
+	}
+	if sb, serr := os.ReadFile(stampPath); serr == nil && string(sb) == wantStamp {
+		if mb, merr := os.ReadFile(displayModePath); merr == nil && string(mb) == wantMode {
+			if bytes.Contains(raw, []byte("iPhone 18 Pro Max")) && bytes.Contains(raw, []byte("YlEtTtHlNesRBMal1CqRaA")) {
+				return nil
+			}
 		}
 	}
-	return nil
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal MobileGestalt.plist: %w", err)
+	}
+	ce, ok := doc["CacheExtra"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	ppi := uint32(460)
+	scaleFloat := uint32(0x40400000) // 3.0f
+	if scale == 2 {
+		ppi = 307
+		scaleFloat = 0x40000000 // 2.0f
+	}
+	ce["YlEtTtHlNesRBMal1CqRaA"] = uint64(1)
+	ce["Z/dqyWS6OZTRy10UcmUAhw"] = "iPhone 18 Pro Max"
+	ce["bbtR9jQx50Fv5Af/affNtA"] = "iPhone 18 Pro Max"
+	traits, ok := ce["oPeik/9e8lQWMszEjbPzng"].(map[string]any)
+	if !ok {
+		traits = map[string]any{}
+		ce["oPeik/9e8lQWMszEjbPzng"] = traits
+	}
+	traits["ArtworkDeviceSubType"] = uint64(2868)
+	traits["ArtworkDeviceProductDescription"] = "iPhone 18 Pro Max"
+	traits["ArtworkDynamicDisplayMode"] = "1"
+	traits["ArtworkDeviceScaleFactor"] = scale
+
+	if dimRaw, ok := ce["oBbtJ8x+s1q0OkaiocPuog"].([]byte); ok && len(dimRaw) >= 12 {
+		updated := make([]byte, len(dimRaw))
+		copy(updated, dimRaw)
+		binary.LittleEndian.PutUint32(updated[0:4], uint32(w))
+		binary.LittleEndian.PutUint32(updated[4:8], uint32(h))
+		binary.LittleEndian.PutUint32(updated[8:12], ppi)
+		if len(updated) >= 16 {
+			binary.LittleEndian.PutUint32(updated[12:16], scaleFloat)
+		}
+		ce["oBbtJ8x+s1q0OkaiocPuog"] = updated
+	} else {
+		buf := make([]byte, 24)
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(w))
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(h))
+		binary.LittleEndian.PutUint32(buf[8:12], ppi)
+		binary.LittleEndian.PutUint32(buf[12:16], scaleFloat)
+		copy(buf[16:], []byte{0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00})
+		ce["oBbtJ8x+s1q0OkaiocPuog"] = buf
+	}
+	fbuf := make([]byte, 16)
+	binary.LittleEndian.PutUint64(fbuf[0:8], math.Float64bits(float64(w)))
+	binary.LittleEndian.PutUint64(fbuf[8:16], math.Float64bits(float64(h)))
+	ce["ybGkijAwLTwevankfVzsDQ"] = fbuf
+
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("marshal MobileGestalt.plist: %w", err)
+	}
+	if err := writeFileAtomic(mgPath, out); err != nil {
+		return fmt.Errorf("write MobileGestalt.plist: %w", err)
+	}
+	if err := writeFileAtomic(displayModePath, []byte(wantMode)); err != nil {
+		return fmt.Errorf("write display-mode: %w", err)
+	}
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 func jobCmd(args []string) (result error) {
@@ -1026,6 +1150,8 @@ func jobCmd(args []string) (result error) {
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
+	panel := fl.String("panel", "", "phone panel spec WxH[@scale] for MobileGestalt/canvas profile")
+	islandActive := fl.Bool("island-active", false, "Dynamic Island is active for this phone boot")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -1147,9 +1273,9 @@ func jobCmd(args []string) (result error) {
 	if stageErr != nil || jobErr != nil || packagesErr != nil {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
-	if !isWatch(*root) {
-		if err := cleanupLegacyPanelProfile(*root); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot clean legacy panel profile: %v\n", err)
+	if !isWatch(*root) && *panel != "" {
+		if err := applyMobileGestaltProfile(*root, *panel, *islandActive); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot apply panel profile: %v\n", err)
 		}
 	}
 	if err := refreshCachePatches(*root); err != nil {

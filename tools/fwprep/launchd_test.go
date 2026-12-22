@@ -4393,41 +4393,100 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 	}
 }
 
-func TestCleanupLegacyPanelProfile(t *testing.T) {
-	root := t.TempDir()
-	// No .panel.profile: leaves existing MobileGestalt and graphics prefs untouched.
+func TestApplyMobileGestaltProfile18ProMax(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "root")
 	mgPath := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")
 	gfxPath := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist")
 	stampPath := filepath.Join(root, "System/Library/xpc/.panel.profile")
-	for _, p := range []string{mgPath, gfxPath} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	modePath := filepath.Join(parent, "display-mode")
+	if err := os.MkdirAll(filepath.Dir(mgPath), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if err := cleanupLegacyPanelProfile(root); err != nil {
-		t.Fatalf("no-op cleanup: %v", err)
-	}
-	for _, p := range []string{mgPath, gfxPath} {
-		if _, err := os.Stat(p); err != nil {
-			t.Errorf("expected %s to remain when .panel.profile is absent", p)
-		}
-	}
-	// With .panel.profile present: removes all three files once.
 	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(stampPath, []byte("1320x2868:v3\n"), 0o644); err != nil {
+	seed := map[string]any{
+		"CacheExtra": map[string]any{
+			"Z/dqyWS6OZTRy10UcmUAhw": "iPhone 14",
+			"bbtR9jQx50Fv5Af/affNtA": "iPhone 14",
+			"oPeik/9e8lQWMszEjbPzng": map[string]any{
+				"ArtworkDeviceSubType":            uint64(2532),
+				"ArtworkDeviceProductDescription": "iPhone 14",
+				"ArtworkDynamicDisplayMode":       "0",
+			},
+		},
+	}
+	if err := writePlist(mgPath, seed); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanupLegacyPanelProfile(root); err != nil {
-		t.Fatalf("cleanup with stamp: %v", err)
+
+	// Apply iPhone 18 Pro Max profile at 1320x2868@3 with Dynamic Island active.
+	if err := applyMobileGestaltProfile(root, "1320x2868@3", true); err != nil {
+		t.Fatalf("apply 18 Pro Max: %v", err)
 	}
-	for _, p := range []string{stampPath, mgPath, gfxPath} {
+	raw, err := os.ReadFile(mgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	ce := doc["CacheExtra"].(map[string]any)
+	if got := ce["Z/dqyWS6OZTRy10UcmUAhw"]; got != "iPhone 18 Pro Max" {
+		t.Errorf("MarketingName = %#v, want iPhone 18 Pro Max", got)
+	}
+	if got := ce["bbtR9jQx50Fv5Af/affNtA"]; got != "iPhone 18 Pro Max" {
+		t.Errorf("ProductDescription = %#v, want iPhone 18 Pro Max", got)
+	}
+	if got := ce["YlEtTtHlNesRBMal1CqRaA"]; got != uint64(1) {
+		t.Errorf("DynamicIsland = %#v, want 1", got)
+	}
+	traits := ce["oPeik/9e8lQWMszEjbPzng"].(map[string]any)
+	if got := traits["ArtworkDeviceSubType"]; got != uint64(2868) {
+		t.Errorf("ArtworkDeviceSubType = %#v, want 2868", got)
+	}
+	if got := traits["ArtworkDeviceProductDescription"]; got != "iPhone 18 Pro Max" {
+		t.Errorf("ArtworkDeviceProductDescription = %#v", got)
+	}
+	if got := traits["ArtworkDynamicDisplayMode"]; got != "1" {
+		t.Errorf("ArtworkDynamicDisplayMode = %#v", got)
+	}
+	gfxRaw, err := os.ReadFile(gfxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gfx map[string]any
+	if _, err := plist.Unmarshal(gfxRaw, &gfx); err != nil {
+		t.Fatal(err)
+	}
+	if gfx["canvas_width"] != uint64(1320) || gfx["canvas_height"] != uint64(2868) {
+		t.Errorf("canvas = %#v", gfx)
+	}
+	mode, err := os.ReadFile(modePath)
+	if err != nil || string(mode) != "1320x2868@3 island\n" {
+		t.Errorf("display-mode = %q, %v", string(mode), err)
+	}
+
+	// Second run is idempotent.
+	st, _ := os.Stat(mgPath)
+	old := st.ModTime().Add(-60 * time.Second)
+	_ = os.Chtimes(mgPath, old, old)
+	if err := applyMobileGestaltProfile(root, "1320x2868@3", true); err != nil {
+		t.Fatalf("idempotent apply: %v", err)
+	}
+	if after, _ := os.Stat(mgPath); !after.ModTime().Equal(old) {
+		t.Errorf("expected idempotent MobileGestalt.plist not to be rewritten")
+	}
+
+	// Revert to iPhone 14 (1170x2532@3, island off) removes overrides and patched plist.
+	if err := applyMobileGestaltProfile(root, "1170x2532@3", false); err != nil {
+		t.Fatalf("revert 1170x2532: %v", err)
+	}
+	for _, p := range []string{gfxPath, stampPath, mgPath} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("expected %s to be removed", p)
+			t.Errorf("expected %s to be removed on revert", p)
 		}
 	}
 }

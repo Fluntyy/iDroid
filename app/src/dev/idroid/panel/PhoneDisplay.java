@@ -5,6 +5,7 @@ package dev.idroid.panel;
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
+    static final String MIGRATED_440 = "migrated_440_v1";
     static final int AUTO = -1;
     // 360 pt at 3x is 1080 pixels wide: on the many 1080 x 2340 (19.5:9) phones, such as the
     // Galaxy A56, the tall-screen height below makes it exactly the panel's resolution, so iOS
@@ -47,9 +48,22 @@ final class PhoneDisplay {
         // Round in points first so both backing scales have the same layout and even pixels.
         // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock
         // layout on tablets, foldable inner displays and unusually long screens.
+        // 440 pt uses exact iPhone 18 Pro Max aspect (956 pt -> 1320x2868@3 / 880x1912@2).
+        float stockRatio = points == 440 ? 956f / 440 : 844f / 390;
         float ratio = shortSide > 0 ? (float) usableHeight / shortSide : 0;
-        if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
+        if (ratio < stockRatio || ratio > 21f / 9) ratio = stockRatio;
         height = 2 * Math.round(points * ratio / 2) * scale;
+    }
+
+    /** One-time migration from legacy saved 390/AUTO widths to 440 pt (iPhone 18 Pro Max). */
+    static int savedWidth(android.content.SharedPreferences prefs) {
+        if (!prefs.getBoolean(MIGRATED_440, false)) {
+            int old = prefs.getInt(WIDTH, 440);
+            android.content.SharedPreferences.Editor ed = prefs.edit().putBoolean(MIGRATED_440, true);
+            if (old == 390 || old == AUTO) ed.putInt(WIDTH, 440);
+            ed.apply();
+        }
+        return prefs.getInt(WIDTH, 440);
     }
 
     /** How an Auto width choice relates to the host panel's physical dimensions. */

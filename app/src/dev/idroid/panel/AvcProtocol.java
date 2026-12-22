@@ -29,23 +29,34 @@ final class AvcProtocol {
         }
     }
 
-    // A preloaded or paused player can retain its decoder for minutes. Leave room for
-    // a handoff between two other players after a full second without input.
-    // If it resumes, all three still count against the component's limit.
+    // A preloaded or paused player can retain its decoder for minutes. Allow up to 3 active
+    // iOS streams across mixed AVC/HEVC codecs (respecting each component's instance limit),
+    // and permit a 4th handoff slot once any active player has been waiting >= 500 ms for input.
     static int offer(int available, boolean mac, Collection<Player> players, long nowMs) {
         int count = players.size();
         if (mac || count == 0) return count < 2 ? available : 0;
-        if (count >= 3) return 0;
-        int common = available & (AVC | HEVC);
+        if (count >= 4) return 0;
+        int avcCount = 0, hevcCount = 0;
+        int avcLimit = Integer.MAX_VALUE, hevcLimit = Integer.MAX_VALUE;
         boolean idle = false;
         for (Player p : players) {
-            if (p == null || p.instances <= count) return 0;
-            common &= p.type;
+            if (p == null) return 0;
+            if ((p.type & AVC) != 0) {
+                avcCount++;
+                if (p.instances < avcLimit) avcLimit = p.instances;
+            }
+            if ((p.type & HEVC) != 0) {
+                hevcCount++;
+                if (p.instances < hevcLimit) hevcLimit = p.instances;
+            }
             long since = p.waitingSince;
-            if (since != 0 && nowMs - since >= 1000) idle = true;
+            if (since != 0 && nowMs - since >= 500) idle = true;
         }
-        if (count == 2 && !idle) return 0;
-        return common == AVC || common == HEVC ? 0x80 | common : 0;
+        if (count >= 3 && !idle) return 0;
+        int allowed = 0;
+        if ((available & AVC) != 0 && avcCount < avcLimit) allowed |= AVC;
+        if ((available & HEVC) != 0 && hevcCount < hevcLimit) allowed |= HEVC;
+        return allowed != 0 ? 0x80 | allowed : 0;
     }
 
     static final int MAX_SAMPLE = 4 * 1024 * 1024;

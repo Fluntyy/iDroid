@@ -285,6 +285,10 @@ final class VideoDecoderLink implements Closeable {
                 if (!readable) continue;
                 if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                if (format.containsKey(MediaFormat.KEY_WIDTH)) {
+                    format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    if (!caps.isFormatSupported(format)) format.removeKey(MediaFormat.KEY_PRIORITY);
+                }
                 if (!tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH)) {
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
                     if (!caps.isFormatSupported(format)) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
@@ -426,8 +430,9 @@ final class VideoDecoderLink implements Closeable {
             try {
                 // Some iOS players wait for the first picture before submitting
                 // a second packet. Let the guest match pictures to presentation
-                // times, as for AVC. Keep Main 10 and the Mac pipeline untouched.
-                boolean iosHevc = !mac && stream.hevc && !p010;
+                // times, as for AVC. Try decode order for Main 10 too; the
+                // runtime fallback below clears it if a component still buffers.
+                boolean iosHevc = !mac && stream.hevc;
                 decodeOrder = stream.aerial || startDecoder(codec, format, false, iosHevc);
                 AvcProtocol.Player player = mac ? null : allowOverlap(socket, codec, mime, type);
                 semiPlanar = stream.aerial ? aerial.semiPlanar : !p010 && isSemiPlanar(format);

@@ -159,13 +159,6 @@ jobs:
             build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
             build/guest-installer/share build/guest-dns build/guest-location
 
-          mkdir -p build/gpu/dist/bin build/gpu/dist/lib build/gpu/dist/include/kext
-          cp "$U/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
-          cp "$U/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
-          cp "$U/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
-          cp "$U/lib/arm64-v8a/libreims_vgpu.so" build/gpu/dist/lib/libreims_vgpu.so
-          cp "$U/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/dist/bin/reims-vgpu-compile
-
           for so in "$U/lib/arm64-v8a/"*.so; do
             base=$(basename "$so")
             case "$base" in
@@ -191,7 +184,6 @@ jobs:
           PY
           test -s build/gpu/host/LICENSES.txt
           test -s build/gpu/driver/LICENSES.txt
-          cp build/gpu/host/LICENSES.txt build/gpu/dist/LICENSES.txt
 
           cp -R "$U/assets/gpu/reims-graphics.bundle" build/gpu/bundle/
           [ ! -d "$U/assets/gpu-watch/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
@@ -212,16 +204,35 @@ jobs:
           rm -rf "$RUNNER_TEMP/beta"
 
       - uses: actions/cache@v6
-        id: rvg_headers
+        id: gpu_dist
         with:
-          path: work/src/reims-vgpu
-          key: rvg-src-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**') }}
+          path: build/gpu/dist
+          key: gpu-dist-v1-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+
+      - uses: actions/cache@v6
+        if: steps.gpu_dist.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-gpu-v1-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: |
+            cargo-gpu-v1-
+
+      - name: Build patched libreims_vgpu.so (reims-vgpu #318, #320, #321)
+        if: steps.gpu_dist.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf build/gpu/dist
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
+          scripts/build-gpu.sh lib
+          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
 
       - name: Build patched gpu-host (Adreno 825 #4390, #4381, #3625)
         run: |
           set -euo pipefail
-          scripts/gpu-sources.sh reims-vgpu
-          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/reims_vgpu.h
           scripts/build-gpu.sh host
 
       - name: ikernel

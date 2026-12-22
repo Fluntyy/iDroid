@@ -217,7 +217,7 @@ final class Kernel {
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
-            int points = prefs.getInt(PhoneDisplay.WIDTH, 440);
+            int points = PhoneDisplay.savedWidth(prefs);
             try {
                 display = Device.phoneDisplay(c, points, quality).effective(extra);
                 // Drawn on the CPU, every pixel is the processor's to draw and the link's to
@@ -239,10 +239,13 @@ final class Kernel {
                 ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "always"), extra)
                 : "off";
         boolean islandFill = "always".equals(islandMode);
+        final boolean islandActive = !"off".equals(islandMode);
+        final String phonePanelSpec = device == Device.PHONE
+                ? (display != null ? display.spec() : "1170x2532@3") : null;
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
         Runnable guestPrep = () -> {
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill);
+            GuestFiles.install(c, root, camera, sileoSetting, islandFill, islandActive, phonePanelSpec);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };

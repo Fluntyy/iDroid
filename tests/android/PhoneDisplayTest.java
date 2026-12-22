@@ -31,7 +31,9 @@ public final class PhoneDisplayTest {
         }
         if (!new PhoneDisplay(-1, 0).standard()) throw new AssertionError();
         if (!new PhoneDisplay(390, 3).mode().equals("1170x2532")) throw new AssertionError();
-        if (!new PhoneDisplay(440, 3, false, 1280, 2772).mode().equals("1320x2856")) throw new AssertionError("440pt 18 Pro Max");
+        if (!new PhoneDisplay(440, 3, false, 1280, 2772).mode().equals("1320x2868")) throw new AssertionError("440pt 18 Pro Max");
+        if (!new PhoneDisplay(440, 3).spec().equals("1320x2868@3")) throw new AssertionError("440pt 3x stock");
+        if (!new PhoneDisplay(440, 2).spec().equals("880x1912@2")) throw new AssertionError("440pt 2x stock");
         if (!new PhoneDisplay(390, 2).mode().equals("780x1688")) throw new AssertionError();
         PhoneDisplay tall = new PhoneDisplay(390, 3, false, 1200, 2670);
         if (!tall.spec().equals("1170x2604@3") || tall.standard()) throw new AssertionError(tall.spec());
