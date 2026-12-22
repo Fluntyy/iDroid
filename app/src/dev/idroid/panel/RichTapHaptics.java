@@ -26,7 +26,6 @@ final class RichTapHaptics extends Haptics {
     private final Constructor<?> player;
     private final ExecutorService worker; // where MiHaptic's start() and stop() queue their calls, if found
     private final RichTapWorker guard;
-    private final boolean separateAttacks;
     private Object tapPlayer;
     private boolean failed;
 
@@ -57,7 +56,6 @@ final class RichTapHaptics extends Haptics {
         stop = p.getMethod("stop");
         worker = workerOf(p);
         guard = new RichTapWorker(worker, e -> Log.w(TAG, "RichTap worker call", e));
-        separateAttacks = isMiHaptic1(p);
     }
 
     /** MiHaptic's HapticPlayer sends start and stop from one static executor of its own. */
@@ -76,30 +74,16 @@ final class RichTapHaptics extends Haptics {
         return null;
     }
 
-    private static boolean isMiHaptic1(Class<?> player) {
-        try {
-            player.getMethod("getMajorVersion");
-            return false;
-        } catch (NoSuchMethodException e) {
-            if (!"Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) return false;
-            try {
-                return "1.0".equals(player.getMethod("getVersion").invoke(null));
-            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-                return false;
-            }
-        }
-    }
-
     private static boolean supportsHe1(Class<?> player) throws ReflectiveOperationException {
         try {
             // The RichTap reference player rejects HE 1 below engine version 1.6.
             int major = (int) player.getMethod("getMajorVersion").invoke(null);
             return major >= HE_1_MIN_MAJOR && major <= 0xff;
         } catch (NoSuchMethodException e) {
-            // MiHaptic 1.0 (myron) and 2.0 both accept HE 1 transients.
-            if (!"Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) return false;
-            Object version = player.getMethod("getVersion").invoke(null);
-            return "1.0".equals(version) || "2.0".equals(version);
+            // Xiaomi's MiHaptic player exposes a string instead. HE 1 was verified on 2.0.
+            // Reject 1.0 to keep v0.10's stronger, instant native Android haptics.
+            return "Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)
+                    && "2.0".equals(player.getMethod("getVersion").invoke(null));
         }
     }
 
@@ -113,7 +97,7 @@ final class RichTapHaptics extends Haptics {
     }
 
     @Override
-    public boolean separateAttacks() { return separateAttacks; }
+    public boolean separateAttacks() { return false; }
 
     private Object newPlayer(String event) throws ReflectiveOperationException {
         return player.newInstance(create.invoke(null,

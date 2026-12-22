@@ -33,13 +33,13 @@ final class AudioLink {
     private static final String TAG = "iDroidAudio";
     private static final int FORMAT = 0x55414449;  // 'IDAU'
     /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
-    private static final int IDLE_MS = 50;
-    /** Target jitter cushion ahead of the playback head: absorbs a 21.3 ms guest IO cycle. */
-    private static final int TARGET_MS = 25;
+    private static final int IDLE_MS = 80;
+    /** Target jitter cushion ahead of the playback head: absorbs Liquid Glass/notification stalls. */
+    private static final int TARGET_MS = 45;
     /** Requested track capacity, subject to Android's minimum. */
-    private static final int BUFFER_MS = 60;
+    private static final int BUFFER_MS = 120;
     /** Discard oldest queued stream frames if total lag exceeds this threshold. */
-    private static final int MAX_LAG_MS = 120;
+    private static final int MAX_LAG_MS = 200;
     /** Upper bound on reported audio-to-haptic sync delay. */
     private static final int MAX_SYNC_MS = 250;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
