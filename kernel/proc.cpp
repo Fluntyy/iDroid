@@ -55,6 +55,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "status.h"
 #include "sysv_sem.h"
 #include "threads.h"
 #include "vm.h"
@@ -93,6 +94,8 @@ pid_t fork_guest() {
   hostlink::torch_before_fork();
   wifi::before_fork();
   hostlink::wifi_before_fork();
+  status::before_fork();
+  hostlink::status_before_fork();
   fileport::before_fork();
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
@@ -130,6 +133,8 @@ pid_t fork_guest() {
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
+  hostlink::status_after_fork(child == 0);
+  status::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);

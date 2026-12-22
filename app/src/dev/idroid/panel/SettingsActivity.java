@@ -1167,6 +1167,15 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_pin_screen,
                         "pin screen lock task block gestures 固定屏幕 屏蔽手势", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_pin_startup,
+                        "pin startup lock task 启动 固定", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_hide_gesture_bar,
+                        "hyperos gesture bar hide navigation 隐藏 手势条 导航", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_lock_android_portrait,
+                        "portrait rotation lock android 竖屏 旋转 锁定", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.stop_on_remove,
                         "recent tasks swipe close 最近任务 划掉 关闭", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -1234,6 +1243,9 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_hw_video_decode,
+                        "hardware video decode mediacodec avc hevc 硬件 视频 解码", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (ios) {
@@ -1565,7 +1577,7 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_dynamic_island_always)};
             String[] islandModes = {"off", "activities", "always"};
             int islandNow = Math.max(0, java.util.Arrays.asList(islandModes)
-                    .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "off")));
+                    .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "always")));
             LinearLayout islandGroup = group(null);
             row(islandGroup, islandLabel, islands[islandNow], v -> {
                 ui.choose(islandLabel, islands, islandNow, which -> {
@@ -1592,7 +1604,7 @@ public final class SettingsActivity extends Activity {
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
-                    prefs.getBoolean(WindowBrightness.GUEST, false),
+                    prefs.getBoolean(WindowBrightness.GUEST, true),
                     (button, checked) -> {
                         prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply();
                         MainActivity.refreshBrightnessFromPrefs();
@@ -1730,6 +1742,33 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.PIN_SCREEN, checked).apply();
                         button.post(this::render);
                     });
+            boolean pinStartup = AppSettings.pinOnStartup(this);
+            ui.switchRow(g, getString(R.string.settings_pin_startup),
+                    getString(pinStartup ? R.string.settings_pin_startup_on : R.string.settings_pin_startup_off),
+                    pinStartup, (button, checked) -> {
+                        AppSettings.setPinOnStartup(this, checked);
+                        button.post(this::render);
+                    });
+            boolean hideGesture = AppSettings.hideGestureLine(this);
+            boolean hasSecure = Build.VERSION.SDK_INT < 23
+                    || checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            ui.switchRow(g, getString(R.string.settings_hide_gesture_bar),
+                    getString(!hasSecure ? R.string.settings_hide_gesture_bar_adb
+                            : hideGesture ? R.string.settings_hide_gesture_bar_on
+                            : R.string.settings_hide_gesture_bar_off),
+                    hideGesture, (button, checked) -> {
+                        AppSettings.setHideGestureLine(this, checked);
+                        button.post(this::render);
+                    });
+            boolean lockPortrait = AppSettings.lockAndroidPortrait(this);
+            ui.switchRow(g, getString(R.string.settings_lock_android_portrait),
+                    getString(lockPortrait ? R.string.settings_lock_android_portrait_on
+                            : R.string.settings_lock_android_portrait_off),
+                    lockPortrait, (button, checked) -> {
+                        AppSettings.setLockAndroidPortrait(this, checked);
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1818,6 +1857,14 @@ public final class SettingsActivity extends Activity {
                             : R.string.settings_audio_effects_off), on,
                     (button, checked) -> {
                         prefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
+                        button.post(this::render);
+                    });
+            boolean hwDecode = AppSettings.hwVideoDecode(this);
+            ui.switchRow(g, getString(R.string.settings_hw_video_decode),
+                    getString(hwDecode ? R.string.settings_hw_video_decode_on
+                            : R.string.settings_hw_video_decode_off), hwDecode,
+                    (button, checked) -> {
+                        AppSettings.setHwVideoDecode(this, checked);
                         button.post(this::render);
                     });
         }

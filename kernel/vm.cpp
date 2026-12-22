@@ -2,6 +2,7 @@
 
 #include "vm.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -11,6 +12,7 @@
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -601,8 +603,10 @@ bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target
 
 }  // namespace
 
-int protect(uint64_t a, uint64_t size, int prot) {
+int protect(uint64_t a, uint64_t size, int vm_prot) {
   if (size == 0) return 0;
+  const bool want_copy = (vm_prot & 0x10) != 0;  // VM_PROT_COPY
+  const int prot = vm_prot & 7;
   uint64_t end;
   if (__builtin_add_overflow(a, size, &end) || end > UINT64_MAX - (kPage - 1)) return 1;
   uint64_t addr = round_down(a), len = round_up(end) - addr;
@@ -636,6 +640,27 @@ int protect(uint64_t a, uint64_t size, int prot) {
     } else if (mprotect(at, len, PROT_READ) == 0) {
       if (promote_private_exec_anon(at, addr, len, prot)) return 0;
       mprotect(at, len, cur_reg.prot);
+    }
+  }
+  if (want_copy && (prot & PROT_WRITE) && errno == EACCES) {
+    void* copy = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (copy != MAP_FAILED) {
+      const pid_t self = getpid();
+      for (uint64_t off = 0; off < len;) {
+        struct iovec local{static_cast<uint8_t*>(copy) + off, len - off};
+        struct iovec remote{reinterpret_cast<void*>(addr + off), len - off};
+        ssize_t got = process_vm_readv(self, &local, 1, &remote, 1, 0);
+        if (got > 0) {
+          off += static_cast<uint64_t>(got);
+          if (off < len) off = std::min<uint64_t>(len, (off + 4096) & ~uint64_t{4095});
+        } else {
+          off = std::min<uint64_t>(len, (off + 4096) & ~uint64_t{4095});
+        }
+      }
+      bool ok = (prot == (PROT_READ | PROT_WRITE) || mprotect(copy, len, prot) == 0) &&
+                mremap(copy, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED;
+      if (ok) return 0;
+      munmap(copy, len);
     }
   }
   return 2;  // KERN_PROTECTION_FAILURE

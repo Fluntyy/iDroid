@@ -297,7 +297,41 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0) continue;
+    if (lstat(tmp, &st) != 0) {
+      // Once an intermediate component does not exist (ENOENT), none of its
+      // descendants can be symlinks. Append the remaining normalized components
+      // without issuing redundant lstat() calls unless "." or ".." appears,
+      // which keeps existing traversal semantics intact.
+      if (!last && errno == ENOENT) {
+        size_t rp = pos;
+        bool has_dot = false;
+        while (pending[rp]) {
+          while (pending[rp] == '/') ++rp;
+          if (!pending[rp]) break;
+          size_t re = rp;
+          while (pending[re] && pending[re] != '/') ++re;
+          size_t rn = re - rp;
+          if ((rn == 1 && pending[rp] == '.') ||
+              (rn == 2 && pending[rp] == '.' && pending[rp + 1] == '.')) {
+            has_dot = true;
+            break;
+          }
+          rp = re;
+        }
+        if (!has_dot) {
+          while (pending[pos]) {
+            while (pending[pos] == '/') ++pos;
+            if (!pending[pos]) break;
+            size_t re = pos;
+            while (pending[re] && pending[re] != '/') ++re;
+            if (!append(out, &olen, pending + pos, re - pos)) return darwin::ENAMETOOLONG_;
+            pos = re;
+          }
+          break;
+        }
+      }
+      continue;
+    }
     if (!S_ISLNK(st.st_mode)) {
       if (cacheable && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
@@ -471,10 +505,17 @@ bool jb_rootless_path(const char* p) {
   return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
 }
 
-// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
-// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
-// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_jb_link(const char* src, const char* dst) {
+bool container_path(const char* p) {
+  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
+  const char* rel = p + g_root_len;
+  return strncmp(rel, "/private/var/mobile/Containers/", 31) == 0;
+}
+
+// Android SELinux denies file:link on app_data_file (EACCES), which breaks hard links under
+// /private/var/jb (dpkg backups) and /private/var/mobile/Containers/ (app file managers such as
+// NSFileManager linkItemAtURL:). Materialize an atomic sibling copy with preserved guest
+// owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_link(const char* src, const char* dst) {
   struct stat dst_st;
   if (lstat(dst, &dst_st) == 0) return EEXIST;
   struct stat st;
@@ -564,8 +605,9 @@ int link_fallback(const char* src, const char* dst, int error) {
     close(fd);
     return error;
   }
-  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+  if ((jb_rootless_path(src) && jb_rootless_path(dst)) ||
+      (container_path(src) && container_path(dst))) {
+    return copy_link(src, dst);
   }
   return error;
 }

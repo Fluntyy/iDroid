@@ -428,6 +428,58 @@ void set_counter_rate() {
   for (uint64_t a : kTicksPerSecond) put(a, rate);
 }
 
+// Runtime shared-cache fixes applied unconditionally on iPhone caches:
+// 1. Restore IconServices store.index lookup/insert instructions so prepared caches
+//    keep fast persistent icon caching.
+// 2. Skip encoding the optional cached _NSLocalizedStringResource in
+//    -[LNStaticDeferredLocalizedString encodeWithCoder:] (LinkMetadata+0xe054 on 24B156), whose
+//    NSXPCEncoder path throws NSInvalidUnarchiveOperationException in Instagram and extensions.
+// 3. Avoid trapping in Foundation.Date._unconditionallyBridgeFromObjectiveC(NSDate?) when given
+//    nil (e.g. IGDirectNoteModel.expiringAtDate == nil); fall through instead of brk #0x1.
+void patch_shared_cache_quirks() {
+  struct Word { uint64_t addr; uint32_t expect_a, expect_b, target; };
+  static const Word kIconWords[] = {
+      {0x1C204D824, 0xD2800000u, 0xF8687A80u, 0xF8687A80u},  // IconServices lookup: ldr x0, [x20, x8, lsl #3]
+      {0x1C206BAC0, 0x52800020u, 0xF8287AB3u, 0xF8287AB3u},  // IconServices insert: str x19, [x21, x8, lsl #3]
+  };
+  bool icon_ok = true;
+  for (const Word& w : kIconWords) {
+    if (!vm::range_in_guest(w.addr, 4)) { icon_ok = false; break; }
+    uint32_t cur = *reinterpret_cast<uint32_t*>(w.addr);
+    if (cur != w.expect_a && cur != w.expect_b) { icon_ok = false; break; }
+  }
+  if (icon_ok) {
+    for (const Word& w : kIconWords) {
+      if (*reinterpret_cast<uint32_t*>(w.addr) != w.target && !vm::write_code(w.addr, &w.target, 4))
+        fatal("icon cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+    }
+  }
+
+  constexpr uint64_t kLnGuardAddr = 0x18DC97050ull;
+  constexpr uint64_t kLnBranchAddr = 0x18DC97054ull;
+  if (vm::range_in_guest(kLnGuardAddr, 8)) {
+    uint32_t prev = *reinterpret_cast<uint32_t*>(kLnGuardAddr);
+    uint32_t cur = *reinterpret_cast<uint32_t*>(kLnBranchAddr);
+    if (prev == 0xF94022C2u && cur == 0xB40000A2u) {  // ldr x2, [x22, #0x40]; cbz x2, +0x14
+      constexpr uint32_t kSkipBranch = 0x14000005u;    // b 0x18dc97068
+      if (!vm::write_code(kLnBranchAddr, &kSkipBranch, 4))
+        fatal("linkmetadata code at %#llx: %s", (unsigned long long)kLnBranchAddr, strerror(errno));
+    }
+  }
+
+  constexpr uint64_t kDateBridgeCbzAddr = 0x180CF0754ull;
+  constexpr uint64_t kDateBridgeBrkAddr = 0x180CF0780ull;
+  if (vm::range_in_guest(kDateBridgeCbzAddr, 0x30)) {
+    uint32_t cbz = *reinterpret_cast<uint32_t*>(kDateBridgeCbzAddr);
+    uint32_t brk = *reinterpret_cast<uint32_t*>(kDateBridgeBrkAddr);
+    if (cbz == 0xB4000160u && brk == 0xD4200020u) {  // cbz x0, 0x180cf0780; ...; brk #0x1
+      constexpr uint32_t kNop = 0xD503201Fu;
+      if (!vm::write_code(kDateBridgeCbzAddr, &kNop, 4))
+        fatal("foundation date bridge code at %#llx: %s", (unsigned long long)kDateBridgeCbzAddr, strerror(errno));
+    }
+  }
+}
+
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
@@ -1035,7 +1087,10 @@ void map_shared_cache(const char* guest_dir) {
   if (identity::ios()) apply_cache_words(host, "idroid-always");
   g_cache_cpu_apps = needs_cpu_apps();
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
-  if (identity::phone()) set_counter_rate();
+  if (identity::phone()) {
+    set_counter_rate();
+    patch_shared_cache_quirks();
+  }
   std::vector<vm::Range> tsd_text;
   patch_shared_cache_fast_svc(tsd_text);
   make_dynamic_region(guest_dir);
@@ -1195,6 +1250,22 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 #endif
   for (; i < n; ++i) hits += rewrite_thread_read(w[i]);
+  // Meta's FBSharedFramework includes FNFAudioPlayerLayer guards for +0x878 / x9
+  // that trap in +0x7c9c0 on unmuted Reels audio when MobileConfig flag +0x851 is 0.
+  if (n >= 0xC01000ull / 4 && w[0] == 0xFEEDFACFu &&
+      w[0x904c20 / 4] == 0x396146A8u && w[0x904c24 / 4] == 0x7100051Fu &&
+      w[0x904c28 / 4] == 0x540000A1u && w[0x904c2c / 4] == 0xAA1503E0u &&
+      w[0x904e10 / 4] == 0x396146A8u && w[0x904e14 / 4] == 0x7100051Fu &&
+      w[0x904e18 / 4] == 0x54000061u && w[0x904e1c / 4] == 0xF9443EA8u &&
+      w[0xa3fb40 / 4] == 0xB5000069u && w[0xa3fb44 / 4] == 0x39614408u &&
+      w[0xa3fb48 / 4] == 0x37000068u && w[0xa3fb4c / 4] == 0xB9407128u) {
+    w[0x904c20 / 4] = 0x52800028u;  // mov w8, #1
+    w[0x904e10 / 4] = 0x52800028u;  // mov w8, #1
+    w[0xa3fb44 / 4] = 0x52800028u;  // mov w8, #1
+    hits += 3;
+    logf("ikernel: patched FBSharedFramework FNFAudioPlayerLayer null-guards @%#llx",
+         (unsigned long long)addr);
+  }
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);

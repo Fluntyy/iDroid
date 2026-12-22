@@ -73,7 +73,7 @@ final class VideoDecoderLink implements Closeable {
         if (link != null) {
             // macOS queries VT's hardware registrations before creating
             // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            requested.removeIf(flag -> !link.supportsFlag(flag));
             if (requested.isEmpty()) {
                 link.close();
                 return null;
@@ -154,7 +154,7 @@ final class VideoDecoderLink implements Closeable {
                     // The macOS wallpaper player prepares the next loop while
                     // the current one is still playing. Never queue a new
                     // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    if (closed || current.size() >= (mac ? 2 : 4)) {
                         peer.close();
                         continue;
                     }
@@ -467,7 +467,7 @@ final class VideoDecoderLink implements Closeable {
             // MediaCodec may allocate its output buffers at the first IDR.
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
-            boolean pipeline = mac && stream.hevc && !decodeOrder && !eos;
+            boolean pipeline = stream.hevc && !decodeOrder && !eos;
             long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
             long start = SystemClock.elapsedRealtime();
             deadline = start + (eos ? 3000 : waitMs);

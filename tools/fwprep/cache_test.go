@@ -1305,3 +1305,163 @@ func TestRefreshSoftPacgaMacOS(t *testing.T) {
 		t.Fatalf("stamp %q, %v", sb, err)
 	}
 }
+
+func TestRepairLegacyPhoneCache(t *testing.T) {
+	put32 := func(b []byte, off uint64, v uint32) { binary.LittleEndian.PutUint32(b[off:], v) }
+	put64 := func(b []byte, off uint64, v uint64) { binary.LittleEndian.PutUint64(b[off:], v) }
+
+	writeSubcache := func(dir, name string, addr, size uint64, fill func(b []byte, foff uint64)) {
+		const mapOff = uint64(0x1000)
+		b := make([]byte, mapOff+size)
+		copy(b, "dyld_v1  arm64e")
+		put32(b, 0x10, 0x200) // mappingOffset
+		put32(b, 0x14, 1)     // mappingCount
+		put64(b, 0x200, addr)
+		put64(b, 0x208, size)
+		put64(b, 0x210, mapOff)
+		put32(b, 0x218, 5) // maxProt
+		put32(b, 0x21C, 5) // initProt (PROT_EXEC = 4 | PROT_READ = 1)
+		fill(b, mapOff)
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const mapOff = uint64(0x1000)
+	for _, tc := range []struct {
+		name string
+		w0   uint32
+		w1   uint32
+	}{
+		{name: "pr2143", w0: 0xB4000354, w1: 0},
+		{name: "phone8", w0: 0x14000018, w1: 0xD503201F},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeSubcache(dir, "dyld_shared_cache_arm64e.01", 0x1843DA000, 0x1000, func(b []byte, foff uint64) {
+				off := foff + (0x1843DA054 - 0x1843DA000)
+				put32(b, off, 0xF9415909)
+				put32(b, off+4, 0xD503201F) // sRGB NOP left by revertP3DisplayGamut
+				put32(b, off+8, 0xF9114E89)
+				put32(b, off+12, 0xD503201F)
+			})
+			writeSubcache(dir, "dyld_shared_cache_arm64e.17", 0x1C204D000, 0x20000, func(b []byte, foff uint64) {
+				useOff := foff + (0x1C204D824 - 0x1C204D000)
+				put32(b, useOff-4, 0x9B08CD28)
+				put32(b, useOff, 0xD2800000)
+
+				setOff := foff + (0x1C206BAC0 - 0x1C204D000)
+				put32(b, setOff, 0x52800020)
+				put32(b, setOff+4, 0x52800020)
+
+				layOff := foff + (layeredIconPC - 0x1C204D000)
+				put32(b, layOff, tc.w0)
+				put32(b, layOff+4, tc.w1)
+			})
+
+			if err := repairLegacyPhoneCache(dir); err != nil {
+				t.Fatalf("repairLegacyPhoneCache: %v", err)
+			}
+
+			b01, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e.01"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := binary.LittleEndian.Uint32(b01[mapOff+(0x1843DA054-0x1843DA000)+4:]); got != 0xB27D0129 {
+				t.Errorf("0x1843DA058 = %#08x, want 0xb27d0129", got)
+			}
+
+			b17, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e.17"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := binary.LittleEndian.Uint32(b17[mapOff+(0x1C204D824-0x1C204D000):]); got != 0xF8687A80 {
+				t.Errorf("0x1C204D824 = %#08x, want 0xf8687a80", got)
+			}
+			if got := binary.LittleEndian.Uint32(b17[mapOff+(0x1C206BAC0-0x1C204D000):]); got != 0xF8287AB3 {
+				t.Errorf("0x1C206BAC0 = %#08x, want 0xf8287ab3", got)
+			}
+			layOff := mapOff + (layeredIconPC - 0x1C204D000)
+			for i, w := range layeredIconCache() {
+				if got := binary.LittleEndian.Uint32(b17[layOff+uint64(i)*4:]); got != w {
+					t.Errorf("layeredIcon[%d] = %#08x, want %#08x", i, got, w)
+				}
+			}
+		})
+	}
+}
+
+func TestRepairCorruptIconCache(t *testing.T) {
+	makeStore := func(dir string, count, capacity uint32, linkAll bool) {
+		const (
+			tableOff = 0x14
+			nodeSize = 172
+		)
+		entryBase := tableOff + int(capacity)*8 + 4
+		b := make([]byte, entryBase+int(count)*nodeSize)
+		binary.LittleEndian.PutUint32(b[0:], 11)
+		binary.LittleEndian.PutUint32(b[4:], 1)
+		binary.LittleEndian.PutUint32(b[8:], count)
+		binary.LittleEndian.PutUint32(b[12:], capacity)
+		limit := int(count)
+		if !linkAll && limit > 0 {
+			limit-- // leave last entry orphaned
+		}
+		for k := 0; k < int(count); k++ {
+			off := entryBase + k*nodeSize
+			binary.LittleEndian.PutUint32(b[off:], uint32(nodeSize))
+		}
+		for k := 0; k < limit; k++ {
+			bucketOff := tableOff + k*8
+			binary.LittleEndian.PutUint32(b[bucketOff:], uint32(k*nodeSize))
+			binary.LittleEndian.PutUint32(b[bucketOff+4:], uint32(nodeSize))
+		}
+		for _, f := range []struct {
+			name string
+			data []byte
+		}{
+			{"store.index", b},
+			{"store-source-registry.map", []byte("reg")},
+			{"tint-color-registry.map", []byte("tint")},
+			{"00000000-0000-0000-0000-000000000001.isdata", []byte("img")},
+			{"__cache_info__", []byte("keep")},
+		} {
+			if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	root := t.TempDir()
+	cacheRoot := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache")
+
+	healthy := filepath.Join(cacheRoot, "HEALTHY")
+	corrupt := filepath.Join(cacheRoot, "CORRUPT")
+	for _, d := range []string{healthy, corrupt} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeStore(healthy, 3, 8, true)
+	makeStore(corrupt, 3, 8, false)
+
+	if err := repairCorruptIconCache(root); err != nil {
+		t.Fatalf("repairCorruptIconCache: %v", err)
+	}
+
+	// Healthy cache must remain untouched.
+	for _, name := range []string{"store.index", "store-source-registry.map", "00000000-0000-0000-0000-000000000001.isdata", "__cache_info__"} {
+		if _, err := os.Stat(filepath.Join(healthy, name)); err != nil {
+			t.Errorf("healthy cache missing %s: %v", name, err)
+		}
+	}
+	// Corrupt cache must have index/maps/isdata cleared while keeping __cache_info__.
+	for _, name := range []string{"store.index", "store-source-registry.map", "tint-color-registry.map", "00000000-0000-0000-0000-000000000001.isdata"} {
+		if _, err := os.Stat(filepath.Join(corrupt, name)); !os.IsNotExist(err) {
+			t.Errorf("corrupt cache still has %s", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(corrupt, "__cache_info__")); err != nil {
+		t.Errorf("corrupt cache lost __cache_info__: %v", err)
+	}
+}

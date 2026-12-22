@@ -34,7 +34,7 @@ final class WindowBrightness {
     }
 
     static void apply(Activity a, int guest) {
-        if (guest >= 0 && prefs(a).getBoolean(GUEST, false) && Device.current(a) == Device.PHONE)
+        if (guest >= 0 && prefs(a).getBoolean(GUEST, true) && Device.current(a) == Device.PHONE)
             set(a.getWindow(), guest);
         else apply(a);
     }

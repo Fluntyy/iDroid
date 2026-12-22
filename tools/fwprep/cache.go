@@ -1446,6 +1446,11 @@ func refreshCachePatches(root string) error {
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
 		return nil
 	}
+	if !isWatch(root) {
+		if err := repairLegacyPhoneCache(dir); err != nil {
+			return err
+		}
+	}
 	if err := patchCache(dir); err != nil {
 		return err
 	}
@@ -1453,6 +1458,175 @@ func refreshCachePatches(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(version))
+}
+
+// repairLegacyPhoneCache restores any legacy phone-srgb / IconServices instructions left on
+// disk by older fork builds (including e415504's phone-8 24-word skip at layeredIconPC) so
+// patchCache() sees either stock words or expected Clock/Calendar words instead of aborting.
+func repairLegacyPhoneCache(dir string) error {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return err
+	}
+	const (
+		gamutAddr        = uint64(0x1843DA054)
+		iconUseCacheAddr = uint64(0x1C204D824)
+		iconSetCacheAddr = uint64(0x1C206BAC0)
+	)
+	layeredWant := layeredIconCache()
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		if err := mapFile(p, func(b []byte) error {
+			if len(b) < 7 || !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			maps, err := plainMappings(b)
+			if err != nil {
+				return err
+			}
+			for _, m := range maps {
+				if m.initp&4 == 0 {
+					continue
+				}
+				if gamutAddr >= m.addr && gamutAddr+16 <= m.addr+m.size {
+					off := m.foff + gamutAddr - m.addr
+					if off+16 <= uint64(len(b)) &&
+						le.Uint32(b[off:]) == 0xF9415909 &&
+						le.Uint32(b[off+4:]) == 0xD503201F &&
+						le.Uint32(b[off+8:]) == 0xF9114E89 &&
+						le.Uint32(b[off+12:]) == 0xD503201F {
+						le.PutUint32(b[off+4:], 0xB27D0129) // orr x9, x9, #8
+					}
+				}
+				if iconUseCacheAddr >= m.addr && iconUseCacheAddr+4 <= m.addr+m.size {
+					off := m.foff + iconUseCacheAddr - m.addr
+					if off >= 4 && off+4 <= uint64(len(b)) &&
+						le.Uint32(b[off-4:]) == 0x9B08CD28 &&
+						le.Uint32(b[off:]) == 0xD2800000 {
+						le.PutUint32(b[off:], 0xF8687A80) // ldr x0, [x20, x8, lsl #3]
+					}
+				}
+				if iconSetCacheAddr >= m.addr && iconSetCacheAddr+8 <= m.addr+m.size {
+					off := m.foff + iconSetCacheAddr - m.addr
+					if off+8 <= uint64(len(b)) &&
+						le.Uint32(b[off:]) == 0x52800020 &&
+						le.Uint32(b[off+4:]) == 0x52800020 {
+						le.PutUint32(b[off:], 0xF8287AB3) // str x19, [x21, x8, lsl #3]
+					}
+				}
+				if layeredIconPC >= m.addr && layeredIconPC+uint64(len(layeredWant))*4 <= m.addr+m.size {
+					off := m.foff + layeredIconPC - m.addr
+					if off+uint64(len(layeredWant))*4 <= uint64(len(b)) {
+						w0 := le.Uint32(b[off:])
+						w1 := le.Uint32(b[off+4:])
+						if w0 == 0xB4000354 || (w0 == 0x14000018 && w1 == 0xD503201F) {
+							for i, w := range layeredWant {
+								le.PutUint32(b[off+uint64(i)*4:], w)
+							}
+						}
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+	}
+	return nil
+}
+
+// iconStoreIndexHasOrphans checks whether any entries in an IconServices store.index are
+// unreachable from its hash buckets (which leaves iconservicesagent re-rendering those icons on
+// every boot without ever re-inserting them into the hash table).
+func iconStoreIndexHasOrphans(indexPath string) bool {
+	b, err := os.ReadFile(indexPath)
+	if err != nil || len(b) < 0x18 || le.Uint32(b[0:4]) != 11 {
+		return false
+	}
+	count := le.Uint32(b[8:12])
+	capacity := le.Uint32(b[12:16])
+	if count == 0 || capacity == 0 || capacity > 1000000 {
+		return false
+	}
+	const (
+		tableOff = uint64(0x14)
+		nodeSize = uint64(172)
+	)
+	entryBase := tableOff + uint64(capacity)*8 + 4
+	if entryBase > uint64(len(b)) {
+		return false
+	}
+	visited := make(map[uint32]struct{}, int(count))
+	for i := uint64(0); i < uint64(capacity); i++ {
+		rel := le.Uint32(b[tableOff+i*8:])
+		sz := le.Uint32(b[tableOff+i*8+4:])
+		if sz != uint32(nodeSize) {
+			continue
+		}
+		seen := make(map[uint32]struct{})
+		for sz == uint32(nodeSize) {
+			if _, loop := seen[rel]; loop || uint64(rel)%nodeSize != 0 {
+				break
+			}
+			absOff := entryBase + uint64(rel)
+			if absOff+nodeSize > uint64(len(b)) {
+				break
+			}
+			seen[rel] = struct{}{}
+			k := rel / uint32(nodeSize)
+			visited[k] = struct{}{}
+			rel = le.Uint32(b[absOff+20:])
+			sz = le.Uint32(b[absOff+24:])
+		}
+	}
+	return uint32(len(visited)) < count
+}
+
+// repairCorruptIconCache removes a corrupted IconServices cache (orphaned store.index entries,
+// missing store.index alongside store-source-registry.map, or bloated > 4 MiB registry map) so
+// iconservicesagent rebuilds a clean, fully-indexed cache on boot.
+func repairCorruptIconCache(root string) error {
+	dirs, err := filepath.Glob(filepath.Join(root,
+		"private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/*"))
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		st, err := os.Stat(d)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		indexPath := filepath.Join(d, "store.index")
+		regPath := filepath.Join(d, "store-source-registry.map")
+		corrupt := iconStoreIndexHasOrphans(indexPath)
+		if !corrupt {
+			if rst, err := os.Stat(regPath); err == nil {
+				if rst.Size() > 4<<20 {
+					corrupt = true
+				} else if _, ierr := os.Stat(indexPath); os.IsNotExist(ierr) {
+					corrupt = true
+				}
+			}
+		}
+		if !corrupt {
+			continue
+		}
+		for _, name := range []string{"store.index", "store-source-registry.map", "tint-color-registry.map"} {
+			if err := os.Remove(filepath.Join(d, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		if isdata, err := filepath.Glob(filepath.Join(d, "*.isdata")); err == nil {
+			for _, f := range isdata {
+				if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // The images that have PACGA (iOS 27.2.1's: 732 of them).

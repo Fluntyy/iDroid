@@ -165,8 +165,11 @@ void* host_thread_main(void* arg) {
   // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
   // workqueue worker sets niceness as it takes its work.
   if (!s.worker) qos_nice_apply(s.initial_qos);
-  __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
-  __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
+  const bool hold = s.suspended && !s.whole_state && thread_registered(th);
+  if (!hold) {
+    __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
+    __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
+  }
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   if (s.worker) {
     t_worker = s.worker;
@@ -190,17 +193,23 @@ void* host_thread_main(void* arg) {
   }
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
-  *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
-  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
-  // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
-  // the live table has no room for cannot be found, so it could never be resumed: it starts at
-  // once (as every thread did before), rather than wait for ever.
-  const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-  if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
-    end_if_terminating();
-    futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = s.port;
+  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it.
+  // Hold with stopped_uc/stopped=1 before publishing thread_port and posting `ready`,
+  // so thread_get_state calls before thread_resume observe valid initial registers.
+  if (hold) {
+    ucontext_t uc{};
+    for (int i = 0; i < 8; ++i) uc.uc_mcontext.regs[i] = s.regs.x[i];
+    uc.uc_mcontext.regs[18] = s.regs.x18;
+    uc.uc_mcontext.sp = s.regs.sp;
+    uc.uc_mcontext.pc = s.regs.pc;
+    park_initial_suspend(th, s.port, s.port_key, &uc, s.ready);
+    for (int i = 0; i < 8; ++i) s.regs.x[i] = uc.uc_mcontext.regs[i];
+    s.regs.x18 = uc.uc_mcontext.regs[18];
+    s.regs.sp = uc.uc_mcontext.sp;
+    s.regs.pc = uc.uc_mcontext.pc;
+  } else if (s.ready) {
+    sem_post(s.ready);
   }
   idroid_enter_guest_regs(&s.regs.x[0]);
 }

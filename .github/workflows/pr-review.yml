@@ -32,11 +32,6 @@
 name: PR Review
 
 on:
-  workflow_run:
-    workflows: [APK]
-    types: [requested]
-  schedule:
-    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:

@@ -29,6 +29,7 @@
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
+#include "status.h"
 #include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
@@ -352,6 +353,36 @@ constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr int kStatusOid = 0x1ff8;    // net.idroid.status (host cellular/Wi-Fi state)
+constexpr char kStatusName[] = "net.idroid.status";
+
+Sys read_status_sysctl(uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  status::Report st{};
+  bool valid = status::current(&st);
+  char op[64] = {};
+  size_t op_len = st.carrier_len < sizeof(op) - 1 ? st.carrier_len : sizeof(op) - 1;
+  if (op_len > 0) memcpy(op, st.carrier, op_len);
+  for (size_t i = 0; i < op_len; ++i)
+    if (op[i] == '\n' || op[i] == '\r') op[i] = ' ';
+  char buf[160];
+  int n = snprintf(buf, sizeof buf, "valid=%d sim=%u cell=%u bars=%u net=%u wifi=%u wbars=%u op=%s",
+                   valid ? 1 : 0, st.sim_present, st.cell_active, st.bars,
+                   st.data_net_type, st.wifi_active, st.wifi_bars, op);
+  if (n < 0) n = 0;
+  uint64_t len = static_cast<uint64_t>(n) + 1;
+  if (oldp) {
+    uint64_t cap = 0;
+    memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+    if (cap < len) {
+      memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
+      return Sys::fail(d::ENOMEM_);
+    }
+    memcpy(reinterpret_cast<void*>(oldp), buf, len);
+  }
+  memcpy(reinterpret_cast<void*>(oldlenp), &len, 8);
+  return Sys::ok();
+}
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -742,6 +773,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kLocationWaitOid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kStatusName) - 1 && !memcmp(nm, kStatusName, nl)) {
+      int oid = kStatusOid;
+      return reply_oid(&oid, sizeof oid);
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -777,6 +812,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
+  if (n == 1 && name[0] == kStatusOid) return read_status_sysctl(a[2], a[3]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -825,6 +861,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
     return location_value(a, true, c.th);
+  if (a[1] == sizeof(kStatusName) - 1 && !memcmp(nm, kStatusName, a[1]))
+    return read_status_sysctl(a[2], a[3]);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

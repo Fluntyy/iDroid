@@ -636,6 +636,22 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 
 }  // namespace
 
+void park_initial_suspend(ThreadHost* th, uint32_t port, uint64_t port_key, ucontext_t* uc, sem_t* ready) {
+  auto* fp = reinterpret_cast<fpsimd_context*>(uc->uc_mcontext.__reserved);
+  if (sizeof(uc->uc_mcontext.__reserved) >= sizeof(*fp)) {
+    fp->head.magic = FPSIMD_MAGIC;
+    fp->head.size = sizeof(*fp);
+  }
+  th->stopped_uc = uc;
+  __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&th->thread_port_key, port_key, __ATOMIC_RELEASE);
+  __atomic_store_n(&th->thread_port, port, __ATOMIC_RELEASE);
+  if (ready) sem_post(ready);
+  park(th, uc);
+  th->stopped_uc = nullptr;
+}
+
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }
@@ -802,10 +818,13 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
+  // ARM_DEBUG_STATE64_COUNT (bvr, bcr, wvr, wcr: 16 u64 each, then mdscr_el1: u64)
+  constexpr uint32_t kDebugWords = 130;
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
       : flavor == 7 ? *count < kExcWords
-                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+      : flavor == 15 ? *count < kDebugWords
+                     : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     if (!thread_get_state_logged(flavor, *count))
       logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
@@ -813,6 +832,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   if (flavor == 7) {
     memset(out, 0, kExcWords * sizeof(uint32_t));
     *count = kExcWords;
+    return 0;
+  }
+  if (flavor == 15) {
+    // ARM_DEBUG_STATE64: XNU answers zeros for a thread that never had debug state set, and
+    // no thread here has: nothing sets breakpoints, watchpoints or single step
+    // (thread_set_state and task_set_state are not answered).
+    memset(out, 0, kDebugWords * sizeof(uint32_t));
+    *count = kDebugWords;
     return 0;
   }
   ucontext_t* uc = nullptr;

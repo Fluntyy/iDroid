@@ -1283,7 +1283,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_protect:
       // address, size, set_maximum, new_protection
       n = r.simple(arg<int32_t>(rq, 16) ? KERN_SUCCESS
-                                        : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), arg<int32_t>(rq, 20) & 7));
+                                        : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), arg<int32_t>(rq, 20) & 0x17));
       return 0;
     case gen::MIG_mach_ports_lookup: {
       // _kernelrpc_mach_ports_lookup3 (same id): three port descriptors

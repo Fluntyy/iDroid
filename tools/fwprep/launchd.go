@@ -826,6 +826,7 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const statusJobKey = "/System/Library/LaunchDaemons/dev.idroid.statusd.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -850,18 +851,19 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+// Bump whenever installerJob, locationJob, statusJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, statusErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-statusd"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t status=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, statusErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -956,6 +958,22 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-statusd"))
+	if err == nil {
+		statusJob := map[string]any{
+			"Label":            "dev.idroid.statusd",
+			"ProgramArguments": []any{"/usr/libexec/idroid-statusd"},
+			"UserName":         "mobile",
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+			"ProcessType":      "Background",
+		}
+		changed = changed || !reflect.DeepEqual(lds[statusJobKey], statusJob)
+		lds[statusJobKey] = statusJob
+	} else if os.IsNotExist(err) && lds[statusJobKey] != nil {
+		delete(lds, statusJobKey)
+		changed = true
+	}
 	return changed
 }
 
@@ -977,6 +995,29 @@ func carPlayPhone(root string) bool {
 		}
 	}
 	return false
+}
+
+// cleanupLegacyPanelProfile removes the obsolete forced 1320x2868/18-Pro-Max overrides left by
+// older fork builds so upstream native --phone-display and --dynamic-island always take over.
+func cleanupLegacyPanelProfile(root string) error {
+	stamp := filepath.Join(root, "System/Library/xpc/.panel.profile")
+	if _, err := os.Stat(stamp); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	targets := []string{
+		stamp,
+		filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist"),
+		filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"),
+	}
+	for _, p := range targets {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func jobCmd(args []string) (result error) {
@@ -1106,8 +1147,18 @@ func jobCmd(args []string) (result error) {
 	if stageErr != nil || jobErr != nil || packagesErr != nil {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
+	if !isWatch(*root) {
+		if err := cleanupLegacyPanelProfile(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot clean legacy panel profile: %v\n", err)
+		}
+	}
 	if err := refreshCachePatches(*root); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
+	}
+	if !isWatch(*root) {
+		if err := repairCorruptIconCache(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot check icon cache: %v\n", err)
+		}
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))

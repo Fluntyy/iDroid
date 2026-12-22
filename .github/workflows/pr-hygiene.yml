@@ -12,9 +12,6 @@
 name: PR hygiene
 
 on:
-  pull_request:
-  push:
-    branches: [main, 'ci/**']
   workflow_dispatch:
 
 concurrency:

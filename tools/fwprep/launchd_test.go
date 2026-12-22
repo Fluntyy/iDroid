@@ -4392,3 +4392,42 @@ func TestMacKeepsSuhelperd(t *testing.T) {
 		t.Fatal("com.apple.suhelperd must not be disabled: softwareupdated downloads through it")
 	}
 }
+
+func TestCleanupLegacyPanelProfile(t *testing.T) {
+	root := t.TempDir()
+	// No .panel.profile: leaves existing MobileGestalt and graphics prefs untouched.
+	mgPath := filepath.Join(root, "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")
+	gfxPath := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist")
+	stampPath := filepath.Join(root, "System/Library/xpc/.panel.profile")
+	for _, p := range []string{mgPath, gfxPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupLegacyPanelProfile(root); err != nil {
+		t.Fatalf("no-op cleanup: %v", err)
+	}
+	for _, p := range []string{mgPath, gfxPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("expected %s to remain when .panel.profile is absent", p)
+		}
+	}
+	// With .panel.profile present: removes all three files once.
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stampPath, []byte("1320x2868:v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupLegacyPanelProfile(root); err != nil {
+		t.Fatalf("cleanup with stamp: %v", err)
+	}
+	for _, p := range []string{stampPath, mgPath, gfxPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be removed", p)
+		}
+	}
+}

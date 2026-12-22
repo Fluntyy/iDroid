@@ -122,6 +122,7 @@ final class Kernel {
         gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
+        if (Device.current(c) == Device.PHONE) StatusLink.start(c);
         AndroidFolder.start(c, Device.current(c));
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).
@@ -154,6 +155,10 @@ final class Kernel {
         boolean wirelessIap = BootStats.takeCarPlayBluetooth(extra);
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
+        if (device == Device.PHONE && !safe && AppSettings.hwVideoDecode(c)) {
+            if (!decoders.contains("--avc-decoder")) decoders.add("--avc-decoder");
+            if (!decoders.contains("--hevc-decoder")) decoders.add("--hevc-decoder");
+        }
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -193,6 +198,10 @@ final class Kernel {
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            if (device == Device.PHONE) {
+                cmd.add("--status-socket");
+                cmd.add(StatusLink.socketPath(c).getPath());
+            }
             Keyboard.bootArguments(cmd);
             MouseState.bootArguments(cmd, Mouse.devices());
             Gamepad.bootArguments(cmd);
@@ -227,7 +236,7 @@ final class Kernel {
         }
         String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
         String islandMode = device == Device.PHONE
-                ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "off"), extra)
+                ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "always"), extra)
                 : "off";
         boolean islandFill = "always".equals(islandMode);
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
