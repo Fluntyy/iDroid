@@ -73,12 +73,14 @@
 #include "shm.h"
 #include "signals.h"
 #include "sysv_sem.h"
+#include "thread_reads.h"
 #include "threads.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "ulock_waiters.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
 
@@ -1157,9 +1159,69 @@ int map_reopened(void* arg) {
 
 Lock& fd_slot(int fd);
 
+using BundleReadIndex = loader::ThreadReadIndex<shm::Lock>;
+BundleReadIndex* g_bundle_reads;
+
+// The descriptor slot is locked both when mapping and when checking the
+// version again. Never hold the slot across a scan or store an fd in shm.
+static std::optional<loader::ThreadReadKey> bundle_read_key(int fd, const struct stat& st,
+                                                           uint64_t offset, uint64_t length) {
+  if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size <= 0 ||
+      offset >= static_cast<uint64_t>(st.st_size))
+    return {};
+  const uint64_t bytes = std::min(length, static_cast<uint64_t>(st.st_size) - offset) & ~3ull;
+  if (bytes < BundleReadIndex::kMinBytes || bytes / 4 > UINT32_MAX) return {};
+  // Exclude files still changing in the current timestamp tick.
+  struct timespec now{};
+  if (clock_gettime(CLOCK_REALTIME, &now) || st.st_ctim.tv_sec >= now.tv_sec) return {};
+  const int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return {};
+  char link[64], name[path::kMax];
+  path::format_proc_self_fd(link, sizeof link, fd);
+  const ssize_t n = readlink(link, name, sizeof name);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof name) return {};
+  name[n] = 0;
+  std::string_view host(name, n);
+  if (path::root_len() > 1) {
+    if (!host.starts_with(path::root())) return {};
+    host.remove_prefix(path::root_len());
+  }
+  if (!loader::bundle_image_path(host)) return {};
+  struct stat guest = st;
+  d::apply_guest_mode(guest, name, fd);
+  if ((guest.st_mode & 0022) || (guest.st_uid == 501 && (guest.st_mode & 0200))) return {};
+  return loader::thread_read_key(st, offset, bytes);
+}
+
+// Use the already-open descriptor. Even closing a private dup can release
+// the app's POSIX locks. Pin its slot for one bounded read at a time and
+// recheck the host inode in case another thread replaced the descriptor.
+static bool read_bundle_sites(int fd, const loader::ThreadReadKey& key, loader::ThreadReadSites& sites) {
+  constexpr size_t chunk = 256 * 1024;
+  const int saved_errno = errno;
+  void* buf = mmap(nullptr, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  bool ok = false;
+  if (buf != MAP_FAILED) {
+    auto read_block = [&](uint32_t* dst, size_t size, uint64_t offset) {
+      Hold slot(fd_slot(fd));
+      struct stat st;
+      if (fstat(fd, &st) || !S_ISREG(st.st_mode) || loader::thread_read_key(st, key.offset, key.length) != key)
+        return false;
+      return pread(fd, dst, size, key.offset + offset) == static_cast<ssize_t>(size);
+    };
+    ok = loader::collect_thread_reads({static_cast<uint32_t*>(buf), chunk / sizeof(uint32_t)},
+                                      key.length, read_block, sites);
+    munmap(buf, chunk);
+  }
+  errno = saved_errno;
+  return ok;
+}
+
 struct MapFileMeta {
   bool is_reg = false;
   int64_t size = 0;
+  bool index_reads = false;
+  std::optional<loader::ThreadReadKey> key;
 };
 
 void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
@@ -1173,6 +1235,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
       meta->is_reg = true;
       meta->size = static_cast<int64_t>(st.st_size);
+      if (meta->index_reads) meta->key = bundle_read_key(fd, st, off, len);
     }
   };
   MappingLock ownership;
@@ -1252,6 +1315,8 @@ Sys do_mmap(const uint64_t* a) {
   const bool code = !anon && !(flags & d::MAP_SHARED_) && (prot & PROT_EXEC);
   const bool need_meta = !anon && !shared && off >= 0 && (code || host_page < vm::kPage);
   MapFileMeta meta{};
+  meta.index_reads = g_bundle_reads && code && prot == (PROT_READ | PROT_EXEC) &&
+                     len >= BundleReadIndex::kMinBytes;
   void* r = map_file(reinterpret_cast<void*>(addr), len, code ? prot | PROT_WRITE : prot, lflags,
                      anon ? -1 : fd, anon ? 0 : off, need_meta ? &meta : nullptr);
   if (r == MAP_FAILED) {
@@ -1263,7 +1328,16 @@ Sys do_mmap(const uint64_t* a) {
     if (meta.is_reg && meta.size > off) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
-      loader::rewrite_tpidrro(addr, bytes);
+      if (meta.key && meta.key->length == bytes) {
+        const bool reused = g_bundle_reads->rewrite(*meta.key, reinterpret_cast<uint32_t*>(addr), [&] {
+          Hold slot(fd_slot(fd));
+          struct stat st;
+          return fstat(fd, &st) == 0 && bundle_read_key(fd, st, off, len) == meta.key;
+        }, [&](loader::ThreadReadSites& sites) { return read_bundle_sites(fd, *meta.key, sites); });
+        ILOG(kLoad, "thread read index: %s %llu bytes", reused ? "reused" : "scanned", (unsigned long long)bytes);
+      } else {
+        loader::rewrite_tpidrro(addr, bytes);
+      }
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);
@@ -2414,12 +2488,7 @@ Sys psynch_rw_unlock(const uint64_t* a) {
 // Waiters per unfair-lock address in this process. XNU returns how many waiters remain
 // after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
 // then wakes the next one), and pthread_dependency_wait_np accepts only 0.
-struct UlockWaiters {
-  uint64_t addr;
-  int32_t n;
-};
-constexpr int kUlockSlots = 512;
-UlockWaiters g_ulock_waiters[kUlockSlots];
+UlockWaiters g_ulock_waiters;
 Lock g_ulock_waiters_lock;
 
 }  // namespace
@@ -2583,16 +2652,17 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
-void init_status_lock() {
+void init_status_lock(bool index_bundle_reads) {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  if (index_bundle_reads) g_bundle_reads = new (shm::alloc(sizeof(BundleReadIndex))) BundleReadIndex();
 }
 
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  g_ulock_waiters.reset();
   new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
@@ -2682,33 +2752,31 @@ Sys psynch_mutexdrop(uint64_t m) {
 
 void ulock_waiter_enter(uint64_t addr) {
   Hold h(g_ulock_waiters_lock);
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+  g_ulock_waiters.enter(addr);
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
   Hold h(g_ulock_waiters_lock);
-  int left = 0;
-  for (auto& w : g_ulock_waiters)
-    if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
-    }
-  return left;
+  return g_ulock_waiters.leave(addr);
 }
 
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
+  // A private lock may have changed between the guest's check and the trap.
+  // In that case FUTEX_WAIT would return EAGAIN. Don't give up a workqueue
+  // slot and admit another worker for a wait that cannot block. An unfair
+  // lock still needs the number of other waiters to decide whether to wake.
+  // For an equal word the futex must still compare and park atomically.
+  // Leave alignment errors and failed probes to the original syscall.
+  if ((type == 1 || type == 2) && !(addr & 3) &&
+      idroid_guest_equal32(gp<const void>(addr), static_cast<uint32_t>(value)) == 0) {
+    if (type == 1) return Sys::ok();
+    Hold h(g_ulock_waiters_lock);
+    return Sys::ok(g_ulock_waiters.count(addr));
+  }
   if (ulock_64(type)) {
     uint64_t cur;
     memcpy(&cur, gp<uint8_t>(addr), 8);

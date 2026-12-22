@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "entry_sweep.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
@@ -97,6 +98,8 @@ struct Table {
   std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
   uint64_t collect_token;
+  EntrySweep sweep;
+  bool defer_count_scan;  // Protected by lock. Only after a complete pass with many survivors.
   uint64_t remote_cursor;
   int32_t remote_hint;
   Entry entries[kEntries];
@@ -497,16 +500,25 @@ void finish_collect_locked(uint64_t claim_token, bool complete, const bool* exam
   int32_t next_collect = used * 2 < kCollectMin ? kCollectMin : used * 2;
   if (next_collect > kEntries - 64) next_collect = kEntries - 64;
   g->collect_at.store(next_collect, std::memory_order_relaxed);
-  g->dead_collect_at.store(baseline_dead + kDeadCollectStep, std::memory_order_relaxed);
+  // A shared buffer often outlives its last port. Rescanning every process for
+  // every 64 such buffers makes a burst of N small mappings quadratic. Back
+  // off only for mappings confirmed live in a complete pass. Cap the extra
+  // slots and keep the independent byte and table pressure triggers.
+  const int32_t dead_step = complete && baseline_dead >= 2 * kDeadCollectStep
+                                ? std::min(baseline_dead, kEntries / 8)
+                                : kDeadCollectStep;
+  g->dead_collect_at.store(baseline_dead + dead_step, std::memory_order_relaxed);
+  g->defer_count_scan = dead_step > kDeadCollectStep;
   g->dead_bytes_collect_at.store(baseline_dead_bytes + kDeadBytesCollectStep,
                                  std::memory_order_relaxed);
   if (claim_token != 0 && g->collect_token == claim_token) g->collect_owner_pid = 0;
   *used_out = used;
 }
 
-bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining, int32_t self, size_t local) {
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
+  prioritize_map_scan(pids, n, self, local, remaining);
   bool complete = true;
   for (int k = 0; k < n && complete && remaining; ++k) {
     char p[64];
@@ -525,12 +537,14 @@ bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
 
 // Frees the entries that no port names and no process maps, scanning /proc/<pid>/maps outside
 // the global cross-process g->lock.
-void collect_unlocked(uint64_t claim_token = 0) {
+void collect_unlocked(uint64_t claim_token = 0, int32_t creator = 0) {
   bool cand[kEntries] = {};
   bool examined[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
   int freed = 0;
   int used = 0;
+  const int32_t self = creator ? creator : getpid();
+  size_t local = 0;
   size_t remaining = 0;
   {
     shm::Hold h(g->lock);
@@ -549,6 +563,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
         cand[i] = true;
         examined[i] = true;
         cand_gen[i] = g->entries[i].gen;
+        if (g->entries[i].owner == self) ++local;
         ++remaining;
       }
     }
@@ -560,7 +575,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
   }
   // Once every candidate has a mapping, no further scan can change what
   // this pass can unlink.
-  const bool complete = scan_mapped_entries(cand, remaining);
+  const bool complete = scan_mapped_entries(cand, remaining, self, local);
   {
     shm::Hold h(g->lock);
     if (complete) {
@@ -576,19 +591,31 @@ void collect_unlocked(uint64_t claim_token = 0) {
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, used, complete ? "" : " (a process could not be read)");
 }
 
-uint64_t claim_threshold_collect() {
+int64_t collect_now_ns() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  const int64_t now_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+uint64_t claim_threshold_collect(bool from_worker = false) {
+  const int64_t now_ns = collect_now_ns();
   const int32_t self = static_cast<int32_t>(getpid());
   shm::Hold h(g->lock);
   if (!threshold_reached_locked()) return 0;
   const int32_t owner = g->collect_owner_pid;
   if (owner != 0 &&
       (kill(owner, 0) == 0 || errno == EPERM) &&
-      now_ns - g->collect_started_ns < 500000000LL) {
+      now_ns - g->collect_started_ns < EntrySweep::kTimeoutNs) {
     return 0;
   }
+  // Only defer a routine count trigger. Recheck under the same lock as
+  // the thresholds, including on wake. Full-table and storage retries
+  // bypass this function entirely.
+  if (!from_worker && g->defer_count_scan &&
+      g->used.load(std::memory_order_relaxed) < g->collect_at.load(std::memory_order_relaxed) &&
+      g->dead_bytes.load(std::memory_order_relaxed) < g->dead_bytes_collect_at.load(std::memory_order_relaxed) &&
+      g->sweep.request(self, now_ns, shm::futex_wake_one))
+    return 0;
   g->collect_owner_pid = self;
   g->collect_started_ns = now_ns;
   if (++g->collect_token == 0) ++g->collect_token;
@@ -1428,6 +1455,15 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
 
 void init() { ensure_table(); }
 
+void* sweep_main(void*) {
+  g->sweep.start();
+  for (;;) {
+    const uint32_t creator = g->sweep.take([](auto* word) { shm::wait_raw(word, 0, -1); });
+    if (uint64_t token = claim_threshold_collect(/*from_worker=*/true)) collect_unlocked(token, creator);
+    g->sweep.finish();
+  }
+}
+
 namespace {
 
 // Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
@@ -1523,6 +1559,57 @@ bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>*
   return true;
 }
 
+// A missing or partially published change invalidates any older observation.
+bool read_maps_change(uint64_t gen, uint64_t* lo, uint64_t* hi) {
+  const MapsChange& c = g_maps_changes[gen % kMapsChanges];
+  if (c.gen.load(std::memory_order_acquire) != gen) return false;
+  *lo = c.lo.load(std::memory_order_relaxed);
+  *hi = c.hi.load(std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return c.gen.load(std::memory_order_relaxed) == gen && !(*lo == 0 && *hi == UINT64_MAX);
+}
+
+// Some launches share pages scattered over many images. On hosts without a
+// VMA query, avoid reading the prefix of /proc/self/maps for every page. A
+// hit proves only that the requested bytes are still private RX. Never use
+// this for region boundaries or file identity, or across two host VMAs.
+struct PrivateCode {
+  std::vector<vm::Range> ranges;
+  uint64_t gen = 0;
+  pid_t pid = 0;
+  unsigned misses = 0;
+
+  void refresh() {
+    ranges.clear();
+    misses = 0;
+    pid = getpid();
+    gen = g_maps_gen.load(std::memory_order_acquire);
+    const uint64_t limit = vm::guest_hi();
+    visit_maps(vm::kGuestLo, [&](uint64_t lo, uint64_t hi, uint64_t, int prot, bool shared,
+                                const char*) {
+      if (lo >= limit) return false;
+      if (!shared && prot == (PROT_READ | PROT_EXEC) &&
+          (ranges.empty() || lo >= ranges.back().hi))
+        ranges.push_back({lo, hi});
+      return ranges.size() < 4096;
+    }, /*need_name=*/false);
+  }
+
+  bool covers(uint64_t start, uint64_t end, uint64_t now) const {
+    if (ranges.empty() || now - gen > kMapsChanges || pid != getpid()) return false;
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), start,
+                               [](uint64_t addr, const vm::Range& r) { return addr < r.hi; });
+    if (it == ranges.end() || it->lo > start || it->hi < end) return false;
+    // Check every change since the original observation, including changes
+    // during the read. A hit for one page says nothing about any other page.
+    for (uint64_t g = gen + 1; g <= now; ++g) {
+      uint64_t a, b;
+      if (!read_maps_change(g, &a, &b) || (a < end && b > start)) return false;
+    }
+    return true;
+  }
+};
+
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
 // reservation counts as unmapped). Uses Linux 6.11+ PROCMAP_QUERY for point probes so single
 // queries after mmap/mprotect do not serialize the whole /proc/self/maps, and falls back to
@@ -1545,13 +1632,8 @@ bool host_region(uint64_t at, Region* out) {
     constexpr size_t kMaxChanged = 32;
     if (to - s.gen > kMapsChanges) return false;
     for (uint64_t g = s.gen + 1; g <= to; ++g) {
-      const MapsChange& c = g_maps_changes[g % kMapsChanges];
-      const uint64_t before = c.gen.load(std::memory_order_acquire);
-      const uint64_t lo = c.lo.load(std::memory_order_relaxed);
-      const uint64_t hi = c.hi.load(std::memory_order_relaxed);
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (before != g || c.gen.load(std::memory_order_relaxed) != g) return false;
-      if (lo == 0 && hi == UINT64_MAX) return false;
+      uint64_t lo, hi;
+      if (!read_maps_change(g, &lo, &hi)) return false;
       if (s.changed.size() == kMaxChanged) {
         // Too many to keep apart: the two nearest become one range over both, which can only
         // send more queries to the host's map, never fewer.
@@ -2252,8 +2334,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       bool shared_ok = true;
       int shared_id = -1;
       uint64_t base_off = 0;
-      visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int host_prot, bool shared,
-                           const char* p) {
+      auto slice = [&](uint64_t lo, uint64_t hi, uint64_t off, int host_prot, bool shared,
+                       const char* p) {
         if (lo > cursor) {
           covered = false;
           shared_ok = false;
@@ -2301,7 +2383,22 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         }
         cursor = s_hi;
         return cursor < end;
-      });
+      };
+      thread_local PrivateCode code;
+      if (code.misses >= 4) code.refresh();
+      const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+      constexpr int rx = PROT_READ | PROT_EXEC;
+      if (code.covers(addr, end, gen)) {
+        slice(addr, end, 0, rx, false, "");
+      } else {
+        visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t off, int host_prot, bool shared,
+                             const char* p) {
+          if (lo <= addr && hi >= end && !shared && host_prot == rx &&
+              !procmap_query_enabled().load(std::memory_order_relaxed))
+            ++code.misses;
+          return slice(lo, hi, off, host_prot, shared, p);
+        });
+      }
       if (shared_ok && cursor >= end && shared_id > 0) {
         int idx = new_view(shared_id, base_off, len, /*imm_filter=*/0);
         if (idx > 0) {
@@ -2375,21 +2472,28 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (tmp == MAP_FAILED) {
-      if (guarded) abort_cow_guard(addr, len);
-      close(fd);
-      discard_new_entry(idx);
-      return 6;
-    }
     int kr = 0;
-    if (want_copy) {
-      if (!guarded || !copy_sparse_snapshot(tmp, addr, len, idx, src_mi))
-        kr = stage_source(tmp, addr, len);
-    } else {
-      safe_copy_from_guest(tmp, addr, len, idx);
+    // For small, single-slice code extracts, fill the new file without a
+    // temporary mapping. A fault or short write falls back for the *whole*
+    // range, including the usual zero fill for unreadable source pages.
+    const bool written = !want_copy && any_exec_slice && slices.size() == 1 && len <= 4 * vm::kPage &&
+                         pwrite(fd, reinterpret_cast<const void*>(addr), len, 0) == static_cast<ssize_t>(len);
+    if (!written) {
+      void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (tmp == MAP_FAILED) {
+        if (guarded) abort_cow_guard(addr, len);
+        close(fd);
+        discard_new_entry(idx);
+        return 6;
+      }
+      if (want_copy) {
+        if (!guarded || !copy_sparse_snapshot(tmp, addr, len, idx, src_mi))
+          kr = stage_source(tmp, addr, len);
+      } else {
+        safe_copy_from_guest(tmp, addr, len, idx);
+      }
+      munmap(tmp, len);
     }
-    munmap(tmp, len);
     if (kr) {
       if (guarded) abort_cow_guard(addr, len);
       close(fd);
@@ -2428,7 +2532,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
             insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
           }
         }
-        bump_maps_gen();
+        bump_maps_gen(addr, addr + len);
       }
       if (map_error) {
         close(fd);

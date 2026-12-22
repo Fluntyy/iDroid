@@ -1556,7 +1556,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
+            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 440),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));

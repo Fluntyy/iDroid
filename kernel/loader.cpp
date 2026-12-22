@@ -12,9 +12,6 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +33,7 @@
 #include "pacga.h"
 #include "path.h"
 #include "signals.h"
+#include "thread_reads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -481,10 +479,6 @@ void patch_shared_cache_quirks() {
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
-constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
-constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
-constexpr uint32_t kMovFromX18 = 0xAA1203E0u;        // mov xN, x18
-constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
 constexpr char kCoreCrypto[] = "/usr/lib/system/libcorecrypto.dylib";
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
@@ -1218,40 +1212,12 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-static bool rewrite_thread_read(uint32_t& insn) {
-  if ((insn & kMrsTpidrMask) == 0xD53BD060u) {
-    insn = kMovFromX18 | (insn & 31);
-  } else if ((insn & kMrsTpidrMask) == kMrsTpidrEl0) {
-    insn = kMovFromXzr | (insn & 31);
-  } else {
-    return false;
-  }
-  return true;
-}
-
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
-  // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
-  // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
-  // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
-  auto* w = reinterpret_cast<uint32_t*>(addr);
-  uint64_t n = len / 4, hits = 0, i = 0;
-#if defined(__aarch64__)
-  const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
-  const uint32x4_t target = vdupq_n_u32(0xD53BD040u);
-  for (; i + 16 <= n; i += 16) {
-    const uint32x4_t m0 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 0), mask), target);
-    const uint32x4_t m1 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 4), mask), target);
-    const uint32x4_t m2 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 8), mask), target);
-    const uint32x4_t m3 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 12), mask), target);
-    const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
-    if (vmaxvq_u32(any) != 0) {
-      for (uint64_t j = i; j < i + 16; ++j) hits += rewrite_thread_read(w[j]);
-    }
-  }
-#endif
-  for (; i < n; ++i) hits += rewrite_thread_read(w[i]);
+  uint64_t hits = scan_thread_reads(addr, len);
   // Meta's FBSharedFramework includes FNFAudioPlayerLayer guards for +0x878 / x9
   // that trap in +0x7c9c0 on unmuted Reels audio when MobileConfig flag +0x851 is 0.
+  auto* w = reinterpret_cast<uint32_t*>(addr);
+  const uint64_t n = len / 4;
   if (n >= 0xC01000ull / 4 && w[0] == 0xFEEDFACFu &&
       w[0x904c20 / 4] == 0x396146A8u && w[0x904c24 / 4] == 0x7100051Fu &&
       w[0x904c28 / 4] == 0x540000A1u && w[0x904c2c / 4] == 0xAA1503E0u &&
@@ -1262,14 +1228,13 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     w[0x904c20 / 4] = 0x52800028u;  // mov w8, #1
     w[0x904e10 / 4] = 0x52800028u;  // mov w8, #1
     w[0xa3fb44 / 4] = 0x52800028u;  // mov w8, #1
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     hits += 3;
     logf("ikernel: patched FBSharedFramework FNFAudioPlayerLayer null-guards @%#llx",
          (unsigned long long)addr);
   }
-  if (hits) {
-    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  if (hits)
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
-  }
 }
 
 // Look only in mapped dyld data segments. An absent or inconsistent section

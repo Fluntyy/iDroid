@@ -21,8 +21,14 @@ final class WindowBrightness {
 
     private static void set(Window w, int value) {
         WindowManager.LayoutParams p = w.getAttributes();
-        float level = value < 0 ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                : Math.max(.04f, value / 100f);
+        float level;
+        if (value < 0) {
+            level = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        } else {
+            // Map iOS's perceptual slider (0..100) onto Android's linear OLED brightness.
+            double t = Math.max(0.0, Math.min(1.0, value / 100.0));
+            level = Math.max(0.005f, Math.min(1.0f, 0.005f + 0.995f * (float) Math.pow(t, 2.4)));
+        }
         if (p.screenBrightness == level) return;
         p.screenBrightness = level;
         w.setAttributes(p);

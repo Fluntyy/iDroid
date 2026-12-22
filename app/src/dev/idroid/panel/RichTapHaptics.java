@@ -24,7 +24,9 @@ final class RichTapHaptics extends Haptics {
 
     private final Method create, start, stop;
     private final Constructor<?> player;
-    private final ExecutorService worker; // where MiHaptic's stop() queues its cancel, if found
+    private final ExecutorService worker; // where MiHaptic's start() and stop() queue their calls, if found
+    private final RichTapWorker guard;
+    private final boolean separateAttacks;
     private Object tapPlayer;
     private boolean failed;
 
@@ -32,7 +34,8 @@ final class RichTapHaptics extends Haptics {
     static RichTapHaptics create(Context c) {
         // On duchamp with Android 17 (#2181), HapticPlayer posts to its own worker,
         // where VibratorManagerService throws in HalVibration.canPipelineWith.
-        // The exception escapes tap()'s catch. Use Android's public effects there.
+        // The exception escapes tap()'s catch, and RichTapWorker takes it only once a tap
+        // is lost. Use Android's public effects there.
         if (Build.VERSION.SDK_INT == 37 && "duchamp".equals(Build.DEVICE)
                 && "Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) return null;
         try {
@@ -53,6 +56,8 @@ final class RichTapHaptics extends Haptics {
         start = p.getMethod("start", int.class, int.class, int.class);
         stop = p.getMethod("stop");
         worker = workerOf(p);
+        guard = new RichTapWorker(worker, e -> Log.w(TAG, "RichTap worker call", e));
+        separateAttacks = isMiHaptic1(p);
     }
 
     /** MiHaptic's HapticPlayer sends start and stop from one static executor of its own. */
@@ -69,6 +74,20 @@ final class RichTapHaptics extends Haptics {
             Log.w(TAG, "RichTap worker", e);
         }
         return null;
+    }
+
+    private static boolean isMiHaptic1(Class<?> player) {
+        try {
+            player.getMethod("getMajorVersion");
+            return false;
+        } catch (NoSuchMethodException e) {
+            if (!"Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) return false;
+            try {
+                return "1.0".equals(player.getMethod("getVersion").invoke(null));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                return false;
+            }
+        }
     }
 
     private static boolean supportsHe1(Class<?> player) throws ReflectiveOperationException {
@@ -94,7 +113,7 @@ final class RichTapHaptics extends Haptics {
     }
 
     @Override
-    public boolean separateAttacks() { return true; }
+    public boolean separateAttacks() { return separateAttacks; }
 
     private Object newPlayer(String event) throws ReflectiveOperationException {
         return player.newInstance(create.invoke(null,
@@ -103,7 +122,7 @@ final class RichTapHaptics extends Haptics {
 
     @Override
     public void tap(float strength, float hz) {
-        if (failed) {
+        if (failed || guard.failed()) {
             super.tap(strength, hz);
             return;
         }
@@ -111,6 +130,7 @@ final class RichTapHaptics extends Haptics {
             tapPlayer = newPlayer(String.format(Locale.ROOT, "{\"Type\":\"transient\",\"RelativeTime\":0,"
                     + "\"Parameters\":{\"Intensity\":%d,\"Frequency\":%d}}",
                     Math.max(1, Math.round(100 * (float) Math.sqrt(strength))), frequency(hz)));
+            guard.arm();
             start.invoke(tapPlayer, 1, 0, 255);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             Log.w(TAG, "RichTap tap", e);
@@ -140,6 +160,7 @@ final class RichTapHaptics extends Haptics {
     private boolean stopTap() {
         if (tapPlayer == null) return false;
         try {
+            guard.arm();
             stop.invoke(tapPlayer);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             Log.w(TAG, "RichTap stop tap", e);

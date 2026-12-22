@@ -40,7 +40,7 @@ using namespace idroid;
 static int failures;
 
 // PhoneDisplay.WIDTHS, in app/src/dev/idroid/panel/PhoneDisplay.java.
-static const int kWidths[] = {320, 346, 360, 390, 406, 460, 520};
+static const int kWidths[] = {320, 346, 360, 390, 406, 440, 460, 520};
 
 // The mode PhoneDisplay makes for these points and scale on a panel of shortSide x longSide
 // (0 x 0: no panel known), as its constructor works it out.

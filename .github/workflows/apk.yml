@@ -159,9 +159,12 @@ jobs:
             build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
             build/guest-installer/share build/guest-dns build/guest-location
 
+          mkdir -p build/gpu/dist/bin build/gpu/dist/lib build/gpu/dist/include/kext
           cp "$U/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
           cp "$U/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
           cp "$U/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
+          cp "$U/lib/arm64-v8a/libreims_vgpu.so" build/gpu/dist/lib/libreims_vgpu.so
+          cp "$U/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/dist/bin/reims-vgpu-compile
 
           for so in "$U/lib/arm64-v8a/"*.so; do
             base=$(basename "$so")
@@ -188,6 +191,7 @@ jobs:
           PY
           test -s build/gpu/host/LICENSES.txt
           test -s build/gpu/driver/LICENSES.txt
+          cp build/gpu/host/LICENSES.txt build/gpu/dist/LICENSES.txt
 
           cp -R "$U/assets/gpu/reims-graphics.bundle" build/gpu/bundle/
           [ ! -d "$U/assets/gpu-watch/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
@@ -206,6 +210,19 @@ jobs:
           cp "$U/assets/daemons/idroid-location" build/guest-location/idroid-location
           [ ! -d "$U/assets/share/Payload" ] || cp -R "$U/assets/share/Payload" build/guest-installer/share/
           rm -rf "$RUNNER_TEMP/beta"
+
+      - uses: actions/cache@v6
+        id: rvg_headers
+        with:
+          path: work/src/reims-vgpu
+          key: rvg-src-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**') }}
+
+      - name: Build patched gpu-host (Adreno 825 #4390, #4381, #3625)
+        run: |
+          set -euo pipefail
+          scripts/gpu-sources.sh reims-vgpu
+          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/reims_vgpu.h
+          scripts/build-gpu.sh host
 
       - name: ikernel
         run: scripts/build.sh
@@ -251,7 +268,7 @@ jobs:
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive; do
+          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
           done
