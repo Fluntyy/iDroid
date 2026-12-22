@@ -66,7 +66,7 @@ void usage() {
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--status-socket PATH] "
+          "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--status-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -249,10 +249,16 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--background-entry-sweep")) background_sweep = true;
     else if (!strcmp(argv[i], "--bundle-read-index")) index_bundle_reads = true;
+    else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
+      const int us = atoi(argv[++i]);
+      shm::g_spin_cap_us = us <= 0 ? 0 : us > 10000 ? 10000 : static_cast<uint32_t>(us);
+    }
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  // With one CPU what a watcher waits for can only come once it stops.
+  if (sysconf(_SC_NPROCESSORS_ONLN) <= 1) shm::g_spin_cap_us = 0;
   proc::g_sileo_enabled = sileo_enabled;
   proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
   if (sileo_enabled) {
@@ -384,7 +390,7 @@ int main(int argc, char** argv) {
   // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
   // (not a --scratch run or a single program beside a running guest, whose volumes they are).
   if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
-  trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
+  trap::init_boot_session();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

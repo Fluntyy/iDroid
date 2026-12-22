@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:49:30 +0800
+Subject: [PATCH] copied: Share the final copy use list with the GPU completion
+
+Once the submission has refined all uses, share their immutable
+vector with its completion handler. Keep read-only uses pinned as
+well. Avoid cloning the per-use ranges and keep the empty path
+allocation-free. Preserve completion order, refusal and reset
+handling.
+
+Upstream-Status: Pending
+Signed-off-by: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+---
+ .../src/rt_platform/command.rs                | 21 ++++++++++++-------
+ .../src/rt_platform/copied.rs                 | 18 +++++++---------
+ 2 files changed, 21 insertions(+), 18 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 496c0b2baaf203270bd71e45a3e91d273d89446f..a78ba8a26f0a0cd677e3988cb4085325df8a1d91 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1489,8 +1489,13 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             let taken = super::copied::take_named(&mut copies);
+             super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
+             let merges = super::copied::writes(&copies);
+-            let flights = Arc::clone(&self.failure.loss.flights);
+-            if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
++            // All use ranges are final now. Share the vector with the completion instead of
++            // duplicating each use and its ranges before the submission can reach the GPU.
++            // Read-only copies must also stay alive. Keep the empty path allocation-free.
++            let copies = (!copies.is_empty()).then(|| Arc::new(copies));
++            if let Some(copies) = &copies {
++                let flights = Arc::clone(&self.failure.loss.flights);
++                let merge = super::copied::merging(Arc::clone(copies), flights, self.resets);
+                 seen.insert(0, Box::new(merge));
+             }
+             self.kept.uses().submitted();
+@@ -1532,11 +1537,13 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     settles,
+                 ))?;
+                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
+-                super::copied::copy_in_part(
+-                    &copies,
+-                    &self.part_synced,
+-                    self.cut.load(Ordering::Relaxed),
+-                );
++                if let Some(copies) = &copies {
++                    super::copied::copy_in_part(
++                        copies,
++                        &self.part_synced,
++                        self.cut.load(Ordering::Relaxed),
++                    );
++                }
+                 self.kept.takes().take(&self.device);
+                 // Not complete until its first completed handler runs, which a refusal never runs.
+                 let loss = &self.failure.loss;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 09c0f95271794ef6684a5f24add6ea1b72588888..cfa21f6690fa56d48485dd56bf3b521d52a32e57 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -889,7 +889,6 @@ impl Drop for Fresh {
+ }
+ 
+ /// A copy a command buffer uses, and the 4 KiB chunks its uses reach.
+-#[derive(Clone)]
+ pub(super) struct CopyUse {
+     /// The copy.
+     copied: Arc<Copied>,
+@@ -1794,23 +1793,20 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
+ /// The completed handler, to run first of a command buffer's, that writes back into the pages
+ /// of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
+ /// the copy, or writes the whole of one of unchanging pages again from them (the module's docs),
+-/// and that holds every one of `copies` until it ran ("Released"); `None` where it uses none.
++/// and that holds every one of `copies` until it ran ("Released"). The commit and completion
++/// share the same immutable use list, including the original range allocations.
+ /// Where `flights`, its device's, has seen a reset begin or end since `resets`, the count as the
+ /// command buffer was made, it writes nothing back into the pages ("Not after a reset").
+ pub(super) fn merging(
+-    copies: &[CopyUse],
++    copies: Arc<Vec<CopyUse>>,
+     flights: Arc<super::fault::Flights>,
+     resets: u64,
+-) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
+-    if copies.is_empty() {
+-        return None;
+-    }
+-    let tracked = InFlightDrops::new(copies);
+-    let copies = copies.to_vec();
+-    Some(move |_: &rt::CommandBuffer| {
++) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
++    let tracked = InFlightDrops::new(&copies);
++    move |_: &rt::CommandBuffer| {
+         merge_back(&copies, flights.resets() != resets);
+         drop(tracked);
+-    })
++    }
+ }
+ 
+ /// Writes back into the pages of each of `copies` that a use of it can write the bytes the GPU

@@ -339,9 +339,9 @@ idroid_guest_equal32:
     .size idroid_guest_equal32, .-idroid_guest_equal32
 
 // int idroid_guest_write(void* dst, const void* src, size_t n)
-// Copies n bytes into guest memory. A store that cannot be made (unmapped or
-// write-protected guest page; CoW writes are retried by the signal handler) faults
-// inside [fault_lo, fault_hi), which signals.cpp redirects to recover (-1).
+// Copies n bytes into or out of guest memory. An access that cannot be made (unmapped
+// page, or a store to a write-protected one; CoW writes are retried by the signal handler)
+// faults inside [fault_lo, fault_hi), which signals.cpp redirects to recover (-1).
     .globl idroid_guest_write
     .type idroid_guest_write, %function
 idroid_guest_write:

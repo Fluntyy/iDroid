@@ -430,9 +430,10 @@ final class VideoDecoderLink implements Closeable {
             try {
                 // Some iOS players wait for the first picture before submitting
                 // a second packet. Let the guest match pictures to presentation
-                // times, as for AVC. Try decode order for Main 10 too; the
-                // runtime fallback below clears it if a component still buffers.
-                boolean iosHevc = !mac && stream.hevc;
+                // times, as for AVC. Keep Main 10 on presentation-order
+                // pipelining so Qualcomm's 10-bit decode-order quirk cannot
+                // break or mis-order HDR streams.
+                boolean iosHevc = !mac && stream.hevc && !p010;
                 decodeOrder = stream.aerial || startDecoder(codec, format, false, iosHevc);
                 AvcProtocol.Player player = mac ? null : allowOverlap(socket, codec, mime, type);
                 semiPlanar = stream.aerial ? aerial.semiPlanar : !p010 && isSemiPlanar(format);

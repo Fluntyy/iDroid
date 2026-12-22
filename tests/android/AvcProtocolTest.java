@@ -208,6 +208,7 @@ public final class AvcProtocolTest {
             ordered.takeTag(1000);
             submit(ordered, 2, idr);
             if (ordered.outputWaitMs(false) != 18) throw new AssertionError("subsequent picture budget");
+            if (ordered.outputWaitMs(true) != 250) throw new AssertionError("HEVC decode-order stall budget");
         }
         reject("wrong VPS", IOException.class, () -> open(hevc(SPS8).put(16, (byte) 0x42)));
         reject("bad HEVC temporal ID", IOException.class, () -> open(hevc(SPS8).put(17, (byte) 0)));

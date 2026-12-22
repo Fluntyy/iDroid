@@ -236,7 +236,7 @@ extern "C" void idroid_fast_svc_entry();
 extern "C" int idroid_guest_store32(void* addr, uint32_t value);
 // Compare an aligned guest word, returning 1 for equal, 0 for changed or -1 on fault.
 extern "C" int idroid_guest_equal32(const void* addr, uint32_t expected);
-// Fault-contained copy into guest memory: returns 0, or -1 when a store faults.
+// Fault-contained copy into or out of guest memory: returns 0, or -1 when an access faults.
 extern "C" int idroid_guest_write(void* dst, const void* src, size_t n);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.

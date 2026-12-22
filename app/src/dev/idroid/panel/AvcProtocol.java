@@ -472,12 +472,14 @@ final class AvcProtocol {
 
     long submitted() { return submitted; }
 
-    // An HEVC decoder reordering pictures may need more input before it
-    // can return the first one. Use the ordinary sample budget in that case.
-    // Its tag stays pending until a later request or the explicit drain.
+    // Keep a 250 ms stall ceiling on HEVC decode-order sessions so a brief
+    // overlay hiccup (e.g. pulling down the status bar or Control Center) does
+    // not trip the 18 ms timeout and permanently disable decode-order for the
+    // rest of the video. Ready frames still return immediately.
     long outputWaitMs(boolean decodeOrder) {
         if (decodeOrder && !hevc) return 1000;
-        return submitted == 1 && (decodeOrder || !reorderedHevc) ? 250 : 18;
+        if (decodeOrder) return 250;
+        return submitted == 1 && !reorderedHevc ? 250 : 18;
     }
 
     // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。

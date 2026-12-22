@@ -58,3 +58,8 @@ bundle-include-the-padded-photo-plane-format-in-text.patch
 graphics-skip-a-begun-buffer-ring-read-at-the-doorbe.patch
 graphics-skip-idle-pipeline-cancellation-on-object-d.patch
 graphics-skip-queue-cleanup-when-destroying-other-ob.patch
+copied-Select-changed-bytes-in-copied-GPU-words-with.patch
+copied-Share-the-final-copy-use-list-with-the-GPU-co.patch
+copied-Record-a-full-copied-span-without-a-range-all.patch
+decode-Start-idle-GPU-lanes-before-a-long-render-pas.patch
+Enable-RGB10_420_2P-543-over-two-plane-x420-xf20-sur.patch

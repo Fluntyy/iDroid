@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:49:34 +0800
+Subject: [PATCH] decode: Start idle GPU lanes before a long render pass
+
+A fast translation lane can reach the first encoder boundary
+just before the 250 us cutoff. Allow a first cut at 175 us when
+the next pass has a full chunk of render ops. Stop the lookahead
+on a non-render op so short passes do not pay an extra submission.
+
+Keep the existing rules for an occupied queue, later parts,
+explicit overrides, gates and platform refusals. Exercise both
+thresholds, short passes, malformed headers and in-flight work.
+
+Upstream-Status: Pending
+Signed-off-by: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 141 +++++++++++++++++-
+ .../reims-vgpu/src/graphics/decode/split.rs   |  10 +-
+ 2 files changed, 147 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..39c6aa3ee06eca3d9c07de767397b9099e05afe6 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -3357,8 +3357,24 @@ impl<P: Platform> GraphicsDecoder<P> {
+         }
+     }
+ 
++    /// Only check the lane if this first part could start an idle queue early.
++    fn idle_cut_ready(&self, walked: Duration, first: bool, rest: &[u8]) -> bool {
++        if walked >= self.split_after() {
++            return true;
++        }
++        // Respect explicit thresholds in tests and benchmarks.
++        #[cfg(test)]
++        if self.shared.split_after.lock().is_some() {
++            return false;
++        }
++        first
++            && walked >= super::split::FIRST_LANE_PART
++            && self.paces_here()
++            && long_render_follows(rest)
++    }
++
+     /// At an encoder's end, `rest` the ops left after it: where the part of the buffer walked
+-    /// since the last is long enough to cut ([`Estimate::cuts`]: [`Self::split_after`] where no
++    /// since the last is long enough to cut ([`Estimate::cuts`]: [`Self::idle_cut_ready`] where no
+     /// command buffer its queue committed is incomplete, else by its estimated GPU time,
+     /// [`Self::behind_work`]), an encoder begins in `rest` ([`encoder_follows`]), its queue holds
+     /// room for another command buffer, the buffer could be committed now
+@@ -3386,7 +3402,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let cuts = if behind {
+             estimate.cuts(walked, true)
+         } else {
+-            walked >= self.split_after()
++            self.idle_cut_ready(walked, s.parts.is_none(), rest)
+         };
+         if !cuts
+             || !encoder_follows(rest)
+@@ -5102,6 +5118,31 @@ fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
+     Some((h.tag, &ops[RGFX_OP_BODY_OFFSET as usize..len], len))
+ }
+ 
++/// An earlier split only pays if enough work follows to overlap the submission.
++/// Inspect at most one chunk of render op headers in the very next pass. Do not
++/// combine small passes or count the render descriptor towards the chunk.
++fn long_render_follows(rest: &[u8]) -> bool {
++    if rest.len() < DEAL_CHUNK_BYTES {
++        return false;
++    }
++    let Some((RGFX_OP_ENCODER_BEGIN_RENDER, _, begin)) = next_op(rest) else {
++        return false;
++    };
++    let mut ops = &rest[begin..];
++    let mut bytes = 0;
++    while bytes < DEAL_CHUNK_BYTES {
++        let Some((tag, _, len)) = next_op(ops) else {
++            return false;
++        };
++        if op_group(tag) != RGFX_OP_GROUP_RENDER {
++            return false;
++        }
++        bytes += len;
++        ops = &ops[len..];
++    }
++    true
++}
++
+ /// Whether an encoder begins in `rest`, the ops after an encoder's end, so a part cut there
+ /// leaves work for the next ([`super::split`], "Where a part is cut"): between encoders a stream
+ /// holds only framing ops, which put no work on the GPU of their own, an event's signal or wait
+@@ -15341,6 +15382,102 @@ mod tests {
+         split
+     }
+ 
++    fn long_passes(n: usize) -> Vec<u8> {
++        pass_of(&draw_ops(2, 0, 0).repeat(96)).repeat(n)
++    }
++
++    #[test]
++    fn early_cut_needs_one_long_render_pass() {
++        let long = long_passes(1);
++        assert!(long_render_follows(&long));
++        assert!(!long_render_follows(&passes(32)));
++        assert!(!long_render_follows(&[blit_ops(), long.clone()].concat()));
++        assert!(!long_render_follows(&long[..DEAL_CHUNK_BYTES]));
++        let mut malformed = long;
++        let (_, _, begin) = next_op(&malformed).unwrap();
++        malformed[begin..begin + 8].fill(0);
++        assert!(!long_render_follows(&malformed));
++
++        for (us, expected) in [(175, 1), (249, 1), (250, 2)] {
++            let mut split = splitting();
++            split.dec.set_pace_anywhere(true);
++            split.dec.set_split_after(None);
++            timed_passes(&split, us);
++            let message = command_buffer_message(410, 140, &passes(2));
++            assert_eq!(
++                split.dec.decode(&split.p.device(), &message).unwrap(),
++                Ok(())
++            );
++            assert_eq!(split.p.world().committed().len(), expected);
++            split.p.world().complete_all(CompleteOn::Caller);
++            assert_eq!(split.records.lock().len(), 1);
++        }
++    }
++
++    /// Advance the virtual clock once per render encoder.
++    fn timed_passes(split: &Split, us: u64) {
++        let per = hooked(&render_ops());
++        let clock = Arc::clone(&split.p);
++        split.dec.set_walk_hook(Some(Arc::new(move |index| {
++            if index.is_multiple_of(per) {
++                clock.virtual_clock().advance(Duration::from_micros(us));
++            }
++        })));
++    }
++
++    #[test]
++    fn only_the_first_idle_lane_part_may_cut_early() {
++        for (lane, us, n, override_after, expected) in [
++            (false, 175, 2, None, 1),
++            (false, 250, 2, None, 2),
++            (true, 174, 2, None, 1),
++            (true, 175, 1, None, 1),
++            (true, 175, 2, None, 2),
++            (true, 175, 3, None, 2),
++            (true, 250, 3, None, 3),
++            (true, 175, 2, Some(SPLIT_AFTER), 1),
++        ] {
++            let split = splitting();
++            split.dec.set_pace_anywhere(lane);
++            split.dec.set_split_after(override_after);
++            timed_passes(&split, us);
++            let Split {
++                p,
++                mut dec,
++                records,
++                ..
++            } = split;
++            let message = command_buffer_message(410, 140, &long_passes(n));
++            assert_eq!(dec.decode(&p.device(), &message).unwrap(), Ok(()));
++            assert_eq!(
++                p.world().committed().len(),
++                expected,
++                "lane={lane}, us={us}, n={n}, override={override_after:?}"
++            );
++            p.world().complete_all(CompleteOn::Caller);
++            let records = records.lock();
++            assert_eq!(records.len(), 1);
++            let r = records[0];
++            assert_eq!((r.cb_obj_id, r.status), (410, RGFX_CB_OK));
++        }
++    }
++
++    #[test]
++    fn an_outstanding_buffer_keeps_the_lane_on_the_busy_cut_policy() {
++        let mut split = pacing();
++        split.dec.set_cut_behind_work(false);
++        let device = split.p.device();
++        let earlier = command_buffer_message(411, 141, &blit_ops());
++        assert_eq!(split.dec.decode(&device, &earlier).unwrap(), Ok(()));
++        timed_passes(&split, 175);
++        let message = command_buffer_message(412, 142, &long_passes(2));
++        assert_eq!(split.dec.decode(&device, &message).unwrap(), Ok(()));
++        assert_eq!(split.p.world().committed().len(), 2);
++        assert!(split.p.call_log().calls_to("split").is_empty());
++        split.p.world().complete_all(CompleteOn::Caller);
++        assert_eq!(split.records.lock().len(), 2);
++    }
++
+     /// Waits, in real time, until `p` has `n` command buffers or more committed and not
+     /// complete, and answers them.
+     fn committed_at_least(p: &FakePlatform, n: usize) -> Vec<ObjId> {
+diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
+index 19229b6a7e7197af9f425d558d284cfd21535ebc..5901d6751675d2338ea9d17661480f984f3b427b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/split.rs
++++ b/crates/reims-vgpu/src/graphics/decode/split.rs
+@@ -6,7 +6,7 @@
+ //! in series: WindowServer's composite of a Liquid Glass desktop took a walk of 2.6 to 3.5 ms and
+ //! then 1.6 to 3.3 ms of GPU work a frame on an RTX 5080 Laptop GPU (measured),
+ //! against a refresh of 8.33 ms. So at an encoder's end, once the part walked so far took
+-//! [`SPLIT_AFTER`], the walk hands the platform that part (`CommandBuffer::split`), which commits
++//! the threshold below, the walk hands the platform that part (`CommandBuffer::split`), which commits
+ //! it on the buffer's queue and answers a command buffer of the queue that goes on from it, and
+ //! the walk goes on in that one. The platform keeps a buffer whole where a part would answer
+ //! otherwise than the whole (its docs list where).
+@@ -44,7 +44,9 @@
+ //! measured (metal2vulkan c796a88d6a) does more work for an encoder the more encoders its command
+ //! buffer holds before it, and a part holds fewer.
+ //!
+-//! **How many parts.** A part is cut each [`SPLIT_AFTER`] while nothing the buffer's queue
++//! **How many parts.** On the queue's lane, the first part can start the idle queue at
++//! [`FIRST_LANE_PART`] before a render pass with at least one chunk of render ops.
++//! Otherwise a part is cut each [`SPLIT_AFTER`] while nothing the queue
+ //! committed, its earlier parts and buffers, is incomplete (`QueueCounts::out`, counted from each
+ //! commit to its completion's handler), up to its queue's room for command buffers
+ //! (`TAKE_IN_FLIGHT_MAX`, [`super::cmdbuf`]). Behind such work a part is cut once its estimated
+@@ -304,6 +306,10 @@ use super::sequencer::RangeOp;
+ /// module docs, "What it gains").
+ pub(crate) const SPLIT_AFTER: Duration = Duration::from_micros(250);
+ 
++/// Start an idle queue while its lane walks a potentially long next encoder.
++/// Subsequent parts keep the usual threshold.
++pub(crate) const FIRST_LANE_PART: Duration = Duration::from_micros(175);
++
+ /// The GPU time, as estimated ([`Estimate`]), a part cut behind its queue's incomplete work is
+ /// walked to ("How many parts"): a refresh at 60 Hz, as [`PACE_AHEAD`], so a buffer of another
+ /// queue committed behind a paced walk's parts waits for about two of them at most. Each part

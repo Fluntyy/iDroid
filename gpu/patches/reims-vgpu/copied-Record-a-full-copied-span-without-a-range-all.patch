@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:49:32 +0800
+Subject: [PATCH] copied: Record a full copied span without a range allocation
+
+A single clamped span touching the first and last chunks reaches
+every chunk. Use All on that side and leave the other side alone.
+Keep exact range sets for the cache. Test both endpoints, clamping,
+one-chunk copies and an independent read and write.
+
+Upstream-Status: Pending
+Signed-off-by: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index cfa21f6690fa56d48485dd56bf3b521d52a32e57..dc7adacfa2b2106a31276df322b4cef624eb4844 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1250,6 +1250,11 @@ impl Used {
+                 };
+                 let bytes = at(bytes.start)..at(bytes.end);
+                 if !bytes.is_empty() {
++                    // One span touching both end chunks reaches every chunk on this side.
++                    if bytes.start < CHUNK && bytes.end > copied.len - CHUNK {
++                        *used = Ranges::All;
++                        break;
++                    }
+                     used.add(bytes);
+                 }
+             }
+@@ -2595,6 +2600,44 @@ mod tests {
+         unsafe { Copied::new(home, len, kind, (copy, cap, None)) }
+     }
+ 
++    #[test]
++    fn one_span_reaching_both_end_chunks_covers_only_its_own_side() -> Result<(), &'static str> {
++        for n in [1, 2, 4] {
++            let mut pages = chunks(n);
++            let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++            let len = n * CHUNK;
++            // SAFETY: the pages outlive the copy.
++            let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++            let used = Used::default();
++            let bytes = len.to_u64();
++            let block = CHUNK.to_u64();
++            used.add_ranges(&copied, false, block - 1, std::iter::once(0..u64::MAX));
++            let uses = used.take();
++            assert_eq!(uses[0].reads, Ranges::All);
++            assert!(uses[0].writes.is_empty());
++            assert!(!uses[0].is_written());
++            used.add_ranges(&copied, true, 0, std::iter::once(0..bytes - block + 1));
++            let uses = used.take();
++            assert!(uses[0].reads.is_empty());
++            assert_eq!(uses[0].writes, Ranges::All);
++            assert!(uses[0].is_written());
++            if n > 1 {
++                used.add_ranges(&copied, false, block, std::iter::once(0..bytes));
++                used.add_ranges(&copied, true, 0, std::iter::once(0..bytes - block));
++                let uses = used.take();
++                assert_eq!(
++                    uses[0].reads,
++                    Ranges::Known(std::iter::once(1..n).collect())
++                );
++                assert_eq!(
++                    uses[0].writes,
++                    Ranges::Known(std::iter::once(0..n - 1).collect())
++                );
++            }
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn blit_ranges_coalesce_and_clamp() -> Result<(), &'static str> {
+         let mut pages = chunks(3);

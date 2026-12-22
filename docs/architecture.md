@@ -55,7 +55,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    downloads the IPSW members it needs (the device tree, the System volume, the OS cryptex
    and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
-   phone).
+   phone). For the Apple TV, which has no IPSW, it downloads the whole OTA update
+   ([tvOS](tvos.md)).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
    cryptex into the root directory, and the App cryptex (Safari's settings pane and its
@@ -214,7 +215,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   every phone, which it does not do with a swipe up from the bottom. Before Android 14 the
   edge is the one the panel saw the touch come down at before Android took it. The whole
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
-  forward) does not reach it.
+  forward) does not reach it, unless **Right-edge back gesture goes Home** is turned off
+  (iPhone only).
   macOS uses native touchscreen input by default, including app-supported multi-finger
   gestures. Choose a mode under **Settings → Navigation and input → macOS touch input**
   or hold the pointer button on the key bar. **Touch as mouse** positions the cursor

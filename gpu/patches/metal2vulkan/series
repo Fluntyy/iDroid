@@ -92,3 +92,6 @@ Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Own-kernels-work-the-YCbCr-store-in-32-bits-where-it.patch
 Decode-padded-photo-planes-in-compute-argument-buffe.patch
 Sample-single-level-BGR10-XR-sRGB-images-in-linear-l.patch
+Enable-RGB10_420_2P-sampling-in-plane_formats.patch
+Runtime-resolve-drawless-Load-MultisampleResolve-pas.patch
+Runtime-let-an-idle-long-allocation-serve-a-slightly.patch

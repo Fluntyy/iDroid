@@ -78,6 +78,7 @@ int current_task() { return 0; }
 int32_t pid_of_task(int t) { return t == 3 ? 4242 : (t == 0 ? getpid() : -1); }
 uint32_t task_port_name(int, int32_t) { return 0; }
 int host_special_get(int, uint32_t*) { return 4; }
+uint32_t io_main_port() { return 0; }
 int host_special_set(int, uint32_t) { return 0; }
 int special_port_get(int, int, uint32_t*) { return 4; }
 int special_port_set(int, int, uint32_t) { return 0; }
@@ -890,6 +891,110 @@ int main() {
               call_policy_set(kSelfPort, mig::Kobj::kTask, 0, 1, 0, nullptr, 8, &pret) &&
               pret == kKernInvalidArgument && threads::policy_calls == 3,
           "MIG_thread_policy_set rejects truncated payload and non-thread kobject");
+    const int32_t prec_words[1] = {32};
+    check(call_policy_set(0x5999, mig::Kobj::kThread, 0, 3, 1, prec_words, 12, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 4 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetPrecedence &&
+              threads::policy_last.importance == 32 &&
+              call_policy_set(0x5999, mig::Kobj::kThread, 0, 3, 0, nullptr, 8, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 4,
+          "MIG_thread_policy_set dispatches THREAD_PRECEDENCE_POLICY and rejects empty payload");
+
+    // MIG_thread_policy (3616, pthread_setschedparam) and MIG_thread_set_policy (3624) wire parsing.
+    auto call_thread_policy = [](uint32_t port, mig::Kobj kind, uint32_t bits, int32_t policy, uint32_t count,
+                                 const int32_t* base, int32_t set_limit, uint32_t payload_bytes, int32_t* ret_out) {
+      uint8_t body[80] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &policy, 4);
+      memcpy(body + 12, &count, 4);
+      if (base && count && count <= 5) memcpy(body + 16, base, 4 * count);
+      if (count <= 5) memcpy(body + 16 + 4 * count, &set_limit, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + 8 + payload_bytes;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3616;  // MIG_thread_policy
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+    const int32_t rr63[2] = {63, 10}, ts47[1] = {47}, fifo15[1] = {15};
+    check(call_thread_policy(0x5999, mig::Kobj::kThread, 0, 2, 2, rr63, 1, 20, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 5 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 32,
+          "MIG_thread_policy dispatches POLICY_RR priority 63");
+    check(call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 1, 1, ts47, 1, 16, &pret) && pret == kKernSuccess &&
+              threads::policy_calls == 6 && threads::policy_port == kSelfPort &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 16 &&
+              call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 4, 1, fifo15, 1, 16, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 7 && threads::policy_last.importance == -16,
+          "MIG_thread_policy dispatches POLICY_TIMESHARE and POLICY_FIFO");
+    check(call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 99, 1, ts47, 1, 16, &pret) &&
+              pret == qos_nice::kKernInvalidPolicy &&
+              call_thread_policy(kSelfPort, mig::Kobj::kThread, 0, 2, 2, rr63, 1, 16, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_policy(kSelfPort, mig::Kobj::kTask, 0, 1, 1, ts47, 1, 16, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 7,
+          "MIG_thread_policy rejects invalid policy, truncated payload, and non-thread kobject");
+
+    auto call_thread_set_policy = [](uint32_t port, mig::Kobj kind, uint32_t pset, int32_t policy, uint32_t base_cnt,
+                                     const int32_t* base, uint32_t lim_cnt, const int32_t* lim,
+                                     uint32_t payload_bytes, int32_t* ret_out) {
+      uint8_t body[96] = {};
+      uint32_t dcnt = 1;
+      memcpy(body, &dcnt, 4);
+      memcpy(body + 4, &pset, 4);  // mach_msg_port_descriptor_t (12 bytes, type 0)
+      body[16 + 4] = 1;            // NDR at offset 16 (4 + 12): {0,0,0,0,1,0,0,0}
+      uint8_t* data = body + 24;
+      memcpy(data, &policy, 4);
+      memcpy(data + 4, &base_cnt, 4);
+      if (base && base_cnt && base_cnt <= 5) memcpy(data + 8, base, 4 * base_cnt);
+      const uint32_t loff = 8 + 4 * (base_cnt <= 5 ? base_cnt : 0);
+      memcpy(data + loff, &lim_cnt, 4);
+      if (lim && lim_cnt && lim_cnt <= 1) memcpy(data + loff + 4, lim, 4 * lim_cnt);
+      mig::Request rq{};
+      rq.bits = 0x80000000u;  // MACH_MSGH_BITS_COMPLEX
+      rq.size = 24 + 16 + 8 + payload_bytes;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3624;  // MIG_thread_set_policy
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+    const int32_t lim63[1] = {63}, lim_bad[1] = {128};
+    check(call_thread_set_policy(0x5999, mig::Kobj::kThread, 0x3003, 2, 2, rr63, 1, lim63, 24, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 8 && threads::policy_port == 0x5999 &&
+              threads::policy_last.op == qos_nice::PolicyOp::kSetLegacyPolicy &&
+              threads::policy_last.importance == 32 &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 4, 1, fifo15, 1, lim63, 20, &pret) &&
+              pret == kKernSuccess && threads::policy_calls == 9 && threads::policy_last.importance == -16,
+          "MIG_thread_set_policy dispatches complex POLICY_RR and POLICY_FIFO requests");
+    check(call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0, 2, 2, rr63, 1, lim63, 24, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 2, 2, rr63, 1, lim63, 20, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kThread, 0x3003, 1, 1, ts47, 1, lim_bad, 20, &pret) &&
+              pret == kKernInvalidArgument &&
+              call_thread_set_policy(kSelfPort, mig::Kobj::kTask, 0x3003, 1, 1, ts47, 1, lim63, 20, &pret) &&
+              pret == kKernInvalidArgument && threads::policy_calls == 9,
+          "MIG_thread_set_policy rejects null pset, truncated limit, out-of-range limit, and non-thread kobject");
 
     ipc::remap_from = ipc::remap_to = 0;
     ipc::owned_self = 0;

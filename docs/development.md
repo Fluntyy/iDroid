@@ -6,7 +6,7 @@ Workflows for testing `ikernel`, iterating on a device without rebuilding the AP
 For GPU development boot, GPU tests, frame-rate measurement, and `gpu-host` debugging, see
 [gpu/README.md](../gpu/README.md).
 
-For a one-time Apple TV 4K import and Android remote gestures, see [tvOS](tvos.md).
+For the Apple TV 4K guest, its firmware and the Android remote gestures, see [tvOS](tvos.md).
 For the square touchscreen model, see [HomeView](homeview.md).
 
 ## Common commands
@@ -141,6 +141,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guests, including supported macOS Aerial movies. Off by default. |
 | `--vp9-decoder`, `--av1-decoder` | Experimental [macOS video playback](../spikes/avplayer/README.md#macos-video-playback) through Android hardware. Off by default. Each decoder flag can be used independently. |
 | `--pacga-trap` | On a core without PAuth, keep emulating every `pacga` in the SIGILL handler instead of rewriting the cache's trapping sites to stubs ([pacga.md](pacga.md)); for A/B measurements |
+| `--rcv-spin US` | How long, at most, a thread about to sleep for a Mach message in `mach_msg`, or for work as an idle workqueue thread, first watches for it (default `200`; `0`: never, as with one online CPU). What arrives meanwhile wakes no sleeping thread on another CPU. Each thread learns per port whether watching pays and stops where it keeps finding nothing. For A/B measurements |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--casefold-volume PATH` | On macOS, give an existing case-insensitive directory under `/Users/darwin/` a distinct filesystem ID for clients that cache lookup rules per volume. The mount reports its backing directory as its source so Launch Services can distinguish it from the Data mount. Use a canonical guest path without symlinks or casefold ancestors. While mounted, the path and its ancestors cannot be moved or removed. Renames and hard links across the boundary return EXDEV. The host directory must already have the Linux casefold flag. This option does not convert files or set flags. |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |

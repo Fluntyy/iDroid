@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:49:28 +0800
+Subject: [PATCH] copied: Select changed bytes in copied GPU words with masks
+
+Compare the eight bytes of a changed word in parallel. Keep any
+CPU change on a conflict and never rewrite an unselected byte.
+Store two groups of three bytes together where both fourth bytes
+stay untouched. Leave the in-place scan and per-word loads alone.
+
+Exercise every pair of change and conflict masks and an independent
+destination value to catch redundant writes.
+
+Upstream-Status: Pending
+Signed-off-by: SuYiBai0 <105103243+SuYiBai0@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 100 +++++++++++++++---
+ 1 file changed, 85 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index bccccab539a90de9fcc8bafadda75dc3220d070c..09c0f95271794ef6684a5f24add6ea1b72588888 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -199,8 +199,8 @@
+ //!   base's (the copy's where the chunk has no base, "The base"); at a completion, a chunk of the
+ //!   copy is compared with the base's in place, and each word from the first block that differs
+ //!   on is read again, as work still in flight may write the copy meanwhile (`first_diff_words`,
+-//!   `Copied::merge_back`). Only a chunk that differs is compared a word and then a byte at a
+-//!   time, and stored byte by byte where not all of a word's bytes change.
++//!   `Copied::merge_back`). Within a changed word, only the bytes selected by [`store`] are
++//!   written, even when a neighbour changed again since the load.
+ //! - **Writes dropped** where the copy is of pages whose GPU writes Metal drops ([`Kind::Drops`]:
+ //!   pages their process maps read-only, `super::buffer`'s docs, "Read-only memory"): nothing is
+ //!   ever written into the pages, and the copy has no base. A commit whose uses can write the copy
+@@ -257,7 +257,7 @@ use std::sync::{Arc, OnceLock, Weak};
+ use metal2vulkan_runtime as rt;
+ 
+ use crate::answer::Counter;
+-use crate::core::num::{ToU64 as _, ToUsize as _};
++use crate::core::num::{ToU64 as _, ToUsize as _, Truncate as _};
+ use crate::core::platform::blit::ResourceRef;
+ use crate::core::platform::device::NoCopyDeallocator;
+ use crate::core::platform::os::Clock as _;
+@@ -2518,26 +2518,50 @@ thread_local! {
+         const { std::cell::RefCell::new(None) };
+ }
+ 
+-/// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+-/// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+-/// byte by byte. The bytes written.
++/// Sets the high bit of each nonzero byte, with no carry between bytes: each low seven bits
++/// plus 127 sum to at most 254 and reach 128 iff one of those bits was set.
++fn changed_bytes(x: u64) -> u64 {
++    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
++    ((x & LOW).wrapping_add(LOW) | x) & !LOW
++}
++
++/// Writes each changed byte of `new` at `to`, except where `other` already differs from `was`.
++/// The mask comes from the snapshots alone. Never load or rewrite a neighbouring byte at `to`:
++/// a guest or GPU write may already have reached it. Returns the number of bytes written.
+ ///
+ /// # Safety
+ ///
+ /// `to` is 8 writable bytes, 8-aligned.
++#[inline]
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+-    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+-    let o = other.map(u64::to_ne_bytes);
+-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
+-    if (0..8).all(&writes) {
+-        // SAFETY: the caller's.
++    let changed = changed_bytes(new ^ was);
++    let keep = other.map_or(0, |word| changed_bytes(word ^ was));
++    let mut mask = (changed & !keep).to_le();
++    if mask == 0x8080_8080_8080_8080 {
++        // SAFETY: the caller's and every byte is selected.
+         unsafe { to.cast::<u64>().write(new) };
+         return 8;
+     }
++    let bytes = new.to_le();
++    if mask == 0x0080_8080_0080_8080 {
++        // Two four-byte pixels with their fourth bytes unchanged.
++        // SAFETY: only the selected bytes at offsets 0..3 and 4..7, both pairs aligned.
++        unsafe {
++            to.cast::<u16>().write(bytes.low_u16().to_le());
++            to.add(2).write((bytes >> 16).low_u8());
++            to.add(4)
++                .cast::<u16>()
++                .write((bytes >> 32).low_u16().to_le());
++            to.add(6).write((bytes >> 48).low_u8());
++        }
++        return 6;
++    }
+     let mut written = 0;
+-    for j in (0..8).filter(|&j| writes(j)) {
+-        // SAFETY: the caller's; `j` is below 8.
+-        unsafe { to.add(j).write(n[j]) };
++    while mask != 0 {
++        let i = mask.trailing_zeros() >> 3;
++        // SAFETY: a set bit identifies one selected byte, with i in 0..8.
++        unsafe { to.add(i.to_usize()).write((bytes >> (i * 8)).low_u8()) };
++        mask &= mask - 1;
+         written += 1;
+     }
+     written
+@@ -3384,7 +3408,7 @@ mod tests {
+     }
+ 
+     /// A store writes the bytes that changed, and of those only where the other side's byte is
+-    /// still the old one: all 8 in one store, else byte by byte.
++    /// still the old one.
+     #[test]
+     fn a_store_writes_only_the_bytes_to_be_written() {
+         let mut word = [0_u64; 1];
+@@ -3924,6 +3948,52 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// Even if the destination changed again since the snapshots, no neighbouring byte
++    /// outside the selected mask is ours to write. Cover all pairs of eight-byte masks.
++    #[test]
++    fn a_store_respects_every_change_and_conflict_mask() {
++        let before = [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x55, 0xaa];
++        let delta = [0x01, 0x80, 0x7f, 0xff, 0x81, 0xfe, 0x02, 0x40];
++        let was = u64::from_ne_bytes(before);
++        for changes in 0..=u8::MAX {
++            let new = std::array::from_fn(|i| {
++                before[i] ^ if changes & (1 << i) == 0 { 0 } else { delta[i] }
++            });
++            for conflicts in std::iter::once(None).chain((0..=u8::MAX).map(Some)) {
++                let other = conflicts.map(|bits| {
++                    std::array::from_fn(|i| {
++                        before[i]
++                            ^ if bits & (1 << i) == 0 {
++                                0
++                            } else {
++                                delta[7 - i]
++                            }
++                    })
++                });
++                let mut expected = [0x39; 8];
++                let mut target = u64::from_ne_bytes(expected);
++                let mut count = 0;
++                for i in 0..8 {
++                    if new[i] != before[i] && other.is_none_or(|v| v[i] == before[i]) {
++                        expected[i] = new[i];
++                        count += 1;
++                    }
++                }
++                // SAFETY: the target is an aligned, writable word.
++                let written = unsafe {
++                    store(
++                        std::ptr::from_mut(&mut target).cast(),
++                        u64::from_ne_bytes(new),
++                        was,
++                        other.map(u64::from_ne_bytes),
++                    )
++                };
++                assert_eq!(written, count);
++                assert_eq!(target.to_ne_bytes(), expected);
++            }
++        }
++    }
++
+     #[test]
+     fn chunk_matches_detects_single_byte_diffs_at_any_position() {
+         let mut was = [0u64; WORDS];

@@ -24,7 +24,7 @@ permissions:
 env:
   NDK_VERSION: 29.0.14206865
   BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: 94281559f12c5c7e3543dc84ed5d9904ae453ec1385e210142f3cb0407216172
+  BETA_APK_SHA256: 3902bdfad372e453916e503158183d69e9e4e0b200e26777fa364cbac604f23d
 
 jobs:
   status-kept:
@@ -137,7 +137,7 @@ jobs:
         id: beta_apk
         with:
           path: build/upstream-beta
-          key: upstream-beta-apk-94281559f1
+          key: upstream-beta-apk-3902bdfad3
 
       - name: Stage upstream beta guest bundles, GPU host & Turnip/PanVK drivers
         run: |
@@ -219,7 +219,7 @@ jobs:
           restore-keys: |
             cargo-gpu-v1-
 
-      - name: Build patched libreims_vgpu.so (reims-vgpu #318, #320, #321)
+      - name: Build patched libreims_vgpu.so (reims-vgpu #318/#320/#321/#4011/#4231, metal2vulkan #4011/#3739/#4296)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -230,7 +230,7 @@ jobs:
           STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
 
-      - name: Build patched gpu-host (Adreno 825 #4390, #4381, #3625)
+      - name: Build patched gpu-host (v0.12 #4240/#4390 + #4381/#3625)
         run: |
           set -euo pipefail
           scripts/build-gpu.sh host
@@ -279,7 +279,7 @@ jobs:
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker; do
+          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker AudioCatchUp PhantomGuide; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
             java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
           done

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RandOm <takekazeX@ink2.top>
+Date: Wed, 23 Dec 2026 03:16:40 +0700
+Subject: [PATCH] Runtime: let an idle long allocation serve a slightly shorter
+ take
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 7d759863265a4ba6743ccec091628f70bd4478c6..1cca5c509d6d826793a5c1a57fcbae631f4b9857 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
+ /// none past the baseline, and 256 MiB about 5 ms; freeing 16 MiB of Shared memory holds one for
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+-/// once: the allocation it makes, a long allocation, serves later takes of that length.
++/// once: the allocation it makes, a long allocation, serves later takes of that length, and while
++/// idle a take a little shorter ([`LONG_SLACK`]).
+ pub(crate) const ALLOCATION_LEN: u64 = 16 << 20;
+ 
++/// The share of an idle long allocation's length a shorter long take may leave unused in it: a
++/// quarter.
++const LONG_SLACK: u64 = 4;
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -918,9 +923,19 @@ impl Allocation {
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+-    /// for a take of exactly its length.
++    /// for a take of exactly its length, or, while it is idle, for a long take it holds with at
++    /// most a [`LONG_SLACK`] of its length to spare. An animation that resizes its scratch
++    /// textures each frame takes a slightly different long length each frame; with exact lengths
++    /// alone every frame made and freed its own allocations (a folder opening in the App Library
++    /// on an Adreno 840: 126 allocations of 16 to 30 MiB a second, each zeroed by the driver).
+     fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++        !self.retiring
++            && (self.unit()
++                || self.len == len
++                || (self.live == 0
++                    && len > ALLOCATION_LEN
++                    && len <= self.len
++                    && self.len - len <= self.len / LONG_SLACK))
+     }
+ }
+ 
