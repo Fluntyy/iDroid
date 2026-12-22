@@ -900,10 +900,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void syncRequestedOrientation() {
-        if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
-    }
-
     /** Whether Android Screen Pinning (Lock Task Mode) is currently active for this task. */
     boolean isScreenPinned() {
         android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
