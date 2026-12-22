@@ -54,6 +54,26 @@ public final class MotionAxesTest {
         }
     }
 
+    private static void testUprightFromGravity() {
+        check(MotionAxes.uprightFromGravity(new float[]{0, G, 0}, G, MotionAxes.ROTATION_0, 3) == 1 &&
+              MotionAxes.uprightFromGravity(new float[]{G, 0, 0}, G, MotionAxes.ROTATION_0, 1) == 3 &&
+              MotionAxes.uprightFromGravity(new float[]{-G, 0, 0}, G, MotionAxes.ROTATION_0, 1) == 4,
+              "uprightFromGravity maps portrait, landscape-left and landscape-right");
+        check(MotionAxes.uprightFromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_0, 1) == 1 &&
+              MotionAxes.uprightFromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_0, 3) == 3,
+              "uprightFromGravity omits upside-down and keeps held orientation");
+        check(MotionAxes.uprightFromGravity(new float[]{0.707f * G, 0.707f * G, 0}, G, MotionAxes.ROTATION_0, 1) == 1 &&
+              MotionAxes.uprightFromGravity(new float[]{0.707f * G, 0.707f * G, 0}, G, MotionAxes.ROTATION_0, 3) == 3,
+              "uprightFromGravity keeps deadband hysteresis around 45 degrees");
+        check(MotionAxes.uprightFromGravity(new float[]{0, 0, G}, G, MotionAxes.ROTATION_0, 3) == 3 &&
+              MotionAxes.uprightFromGravity(new float[]{0, 0, -G}, G, MotionAxes.ROTATION_0, 4) == 4,
+              "uprightFromGravity preserves orientation while lying flat");
+        check(MotionAxes.uprightFromGravity(new float[]{0, G, 0}, G, MotionAxes.ROTATION_270, 1) == 3 &&
+              MotionAxes.uprightFromGravity(new float[]{0, -G, 0}, G, MotionAxes.ROTATION_270, 1) == 4 &&
+              MotionAxes.uprightFromGravity(new float[]{-G, 0, 0}, G, MotionAxes.ROTATION_270, 3) == 1,
+              "uprightFromGravity remaps landscape-natural ROTATION_270 axes");
+    }
+
     private static long[] runGate(int us, long... millis) {
         MotionAxes.RateGate gate = new MotionAxes.RateGate();
         long count = 0, maxGap = 0, last = -1;
@@ -675,6 +695,7 @@ public final class MotionAxesTest {
     public static void main(String[] args) {
         testVectorRemap();
         testFlatFromGravity();
+        testUprightFromGravity();
         testIdleSampling();
         testUserAcceleration();
         testIdleFlush();

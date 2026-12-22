@@ -87,6 +87,7 @@ final class PanelLink {
     private final android.content.Context context;
     private MotionSensors sensors;
     private volatile int displayQuarterTurns;
+    private volatile boolean useGravityOrientation;
     private final PanelOutbox outbox = new PanelOutbox();
     private final PanelOutput outgoing = outbox.input;
     private long macTextUntil;
@@ -121,6 +122,7 @@ final class PanelLink {
         started = true;
         sensors = new MotionSensors(context, this);
         sensors.setDisplayQuarterTurns(displayQuarterTurns);
+        sensors.setUseGravityOrientation(useGravityOrientation);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -197,6 +199,14 @@ final class PanelLink {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
         if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+    }
+
+    /** Uses gravity instead of Android's window rotation for upright iOS orientation. */
+    void setUseGravityOrientation(boolean on) {
+        useGravityOrientation = on;
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setUseGravityOrientation(on);
     }
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */

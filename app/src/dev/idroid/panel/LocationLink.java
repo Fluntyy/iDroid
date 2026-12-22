@@ -31,7 +31,8 @@ final class LocationLink {
     private static final String TAG = "iDroid";
     static final int MAGIC = 0x434c4449;          // 'IDLC'
     static final int REQUEST = 41;                // Activity.requestPermissions' code
-    private static final long INTERVAL_MS = 1000;
+    private static final long INTERVAL_MS = 15000;
+    private static final float MIN_DISTANCE_M = 10f;
     private static final String ASKED = "location-asked";  // the "panel" preferences' key
     private static final String WIFI_ASKED = "wifi-location-asked";
 
@@ -104,7 +105,7 @@ final class LocationLink {
             Location best = null;
             for (String p : providers) {
                 if (!lm.getAllProviders().contains(p)) continue;
-                lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
+                lm.requestLocationUpdates(p, INTERVAL_MS, MIN_DISTANCE_M, l, Looper.getMainLooper());
                 any = true;
                 Location known = lm.getLastKnownLocation(p);
                 // The newest by when each was made (the clock the record carries, not the

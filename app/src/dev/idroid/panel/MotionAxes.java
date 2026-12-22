@@ -94,6 +94,23 @@ final class MotionAxes {
         return held;
     }
 
+    // Upright UIDeviceOrientation (1=Portrait, 3=LandscapeLeft, 4=LandscapeRight) from
+    // gravity when the Android window stays portrait-locked and iOS rotates in-framebuffer.
+    // Uses ~36° thresholds (1.35 ratio) for a ~18° hysteresis deadband around 45° diagonals,
+    // and intentionally omits upside-down (2) to match Face ID / Dynamic Island iPhones.
+    static int uprightFromGravity(float[] v, float g, int rotation, int held) {
+        float xy2 = v[0] * v[0] + v[1] * v[1], z2 = v[2] * v[2];
+        float total = xy2 + z2;
+        if (total < 0.64f * g * g || total > 1.44f * g * g) return held;
+        if (xy2 <= 0.25f * total) return held;  // lying flat: keep last upright
+        float x = remapX(rotation, v[0], v[1]);
+        float y = remapY(rotation, v[0], v[1]);
+        float ax = Math.abs(x), ay = Math.abs(y);
+        if (y > 0f && ay > 1.35f * ax) return 1;      // Portrait
+        if (ax > 1.35f * ay) return x > 0f ? 3 : 4;   // LandscapeLeft (CCW) / LandscapeRight (CW)
+        return held;
+    }
+
     /**
      * Converts a screen-frame attitude quaternion `enu` ([x, y, z, w] in Android's ENU world
      * frame: +X East, +Y North, +Z Up) into iOS's 9-axis compass reference frame `nwu`

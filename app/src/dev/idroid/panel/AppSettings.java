@@ -14,7 +14,7 @@ final class AppSettings {
     private static final String KEY_PIN_ON_STARTUP = "pin_on_startup";
     private static final String KEY_HIDE_GESTURE_LINE = "hide_gesture_line_v2";
     private static final String KEY_HW_VIDEO_DECODE = "hw_video_decode";
-    private static final String KEY_LOCK_ANDROID_PORTRAIT = "lock_android_portrait";
+    private static final String KEY_LOCK_ANDROID_PORTRAIT = "lock_android_portrait_v2";
 
     private AppSettings() { }
 
@@ -43,7 +43,7 @@ final class AppSettings {
     }
 
     static boolean lockAndroidPortrait(Context c) {
-        return prefs(c).getBoolean(KEY_LOCK_ANDROID_PORTRAIT, false);
+        return prefs(c).getBoolean(KEY_LOCK_ANDROID_PORTRAIT, true);
     }
 
     static void setLockAndroidPortrait(Context c, boolean on) {

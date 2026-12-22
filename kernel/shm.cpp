@@ -345,7 +345,9 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
   return wait_raw(w, expect, timeout_ns, interrupted);
 }
 
-uint32_t g_spin_cap_us = 200;
+// Trim default spin cap from 200 us to 50 us to keep mid/big cores from burning power
+// while waiting on slower IPC; still captures fast same-frame handoffs (--rcv-spin US overrides).
+uint32_t g_spin_cap_us = 50;
 
 bool SpinBudget::watch() {
   if (found >= kWatchMin) return true;

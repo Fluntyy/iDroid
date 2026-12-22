@@ -1629,7 +1629,7 @@ bool host_region(uint64_t at, Region* out) {
   // Catches the snapshot up with the changes since its generation: false where one is unknown
   // (no range, or its slot taken again by a later change).
   auto catch_up = [](MapsSnap& s, uint64_t to) {
-    constexpr size_t kMaxChanged = 32;
+    constexpr size_t kMaxChanged = 128;
     if (to - s.gen > kMapsChanges) return false;
     for (uint64_t g = s.gen + 1; g <= to; ++g) {
       uint64_t lo, hi;

@@ -1217,9 +1217,11 @@ public final class MainActivity extends Activity {
 
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
-        if (AppSettings.lockAndroidPortrait(this)) {
+        boolean lockAndroid = Device.current(this) == Device.PHONE && AppSettings.lockAndroidPortrait(this);
+        if (lockAndroid) {
             orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         }
+        if (link != null) link.setUseGravityOrientation(lockAndroid);
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
             panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -1500,6 +1502,7 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
+            startLink.setUseGravityOrientation(Device.current(app) == Device.PHONE && AppSettings.lockAndroidPortrait(app));
             startLink.start(PanelLink.socketPath(app));
             startSound.start(app, AudioLink.socketPath(app));
             if (homeReady != null) {

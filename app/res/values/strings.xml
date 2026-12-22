@@ -246,7 +246,7 @@
     <string name="settings_hide_gesture_bar_off">Keep Android gesture bar with native HyperOS 2-swipe fullscreen protection</string>
     <string name="settings_hide_gesture_bar_adb">Grant once via ADB: adb shell pm grant dev.idroid.panel android.permission.WRITE_SECURE_SETTINGS</string>
     <string name="settings_lock_android_portrait">Lock Android rotation (Portrait)</string>
-    <string name="settings_lock_android_portrait_on">Keeps Android window locked to portrait (suppresses accidental host rotation overlays)</string>
+    <string name="settings_lock_android_portrait_on">Keeps Android window locked to portrait while iOS still auto-rotates natively via accelerometer (prevents Android rotation overlays and flashes)</string>
     <string name="settings_lock_android_portrait_off">Follows iOS orientation lock to rotate Android window when unlocked</string>
     <string name="settings_hw_video_decode">Hardware video decoding (MediaCodec)</string>
     <string name="settings_hw_video_decode_on">Uses host AVC/HEVC hardware decoders for smoother video and lower battery drain (takes effect next boot)</string>

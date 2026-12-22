@@ -148,7 +148,7 @@ final class MotionSensors implements SensorEventListener {
             if (us != 0) {
                 // Display turns arrive directly. Only face-up/down needs the accelerometer.
                 if (gravity != null)
-                    manager.registerListener(orientation, gravity, Math.max(us, MotionAxes.IDLE_US), handler);
+                    manager.registerListener(orientation, gravity, orientationIntervalUs(us), handler);
                 if (pendingResync && displayOrientation != 1) {
                     // A resync was requested while ORIENTATION was still off; complete it now
                     // so SpringBoard observes portrait -> displayOrientation.
@@ -525,24 +525,56 @@ final class MotionSensors implements SensorEventListener {
     // Lying (0.9 g across the screen): face up or down. In between: what it was.
     private final Sensor gravity;
     private int displayOrientation = 1;  // UIDeviceOrientation synced to Android's display rotation (1..4)
+    private boolean useGravityOrientation;
+    private int gravityOrientation = 1;  // upright UIDeviceOrientation (1, 3, 4) from gravity
     private int flatOrientation;         // 0=upright, 5=face up, 6=face down (from gravity Z)
     private int held;  // what was sent last; 0: none since it was turned on
     private boolean reportOrientation;
     private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
     private final Runnable pulseFollowup = this::completeOrientationPulse;
 
+    private int orientationIntervalUs(int us) {
+        return useGravityOrientation
+                ? Math.min(Math.max(us, 50_000), 100_000)
+                : Math.max(us, MotionAxes.IDLE_US);
+    }
+
+    /** When Android is portrait-locked, derive upright iOS orientation directly from gravity. */
+    void setUseGravityOrientation(boolean on) {
+        post(() -> setUseGravityOrientationOnHandler(on));
+    }
+
+    private void setUseGravityOrientationOnHandler(boolean on) {
+        if (useGravityOrientation == on) return;
+        useGravityOrientation = on;
+        if (on) {
+            gravityOrientation = displayOrientation == 2 ? 1 : displayOrientation;
+            cachedPortraitRotation = readPortraitSensorRotation();
+        }
+        if (micros[ORIENTATION] != 0 && gravity != null) {
+            manager.unregisterListener(orientation, gravity);
+            manager.registerListener(orientation, gravity, orientationIntervalUs(micros[ORIENTATION]), handler);
+            int cur = effectiveOrientation();
+            if (cur != held) {
+                held = cur;
+                link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
+            }
+        }
+    }
+
     private void completeOrientationPulse() {
         if (micros[ORIENTATION] == 0) return;
         // Always complete the synthetic portrait transition with the upright display
         // orientation (1..4), not face-up/face-down (5..6), so a landscape tablet lying flat
         // still delivers a real landscape transition to SpringBoard.
-        int target = displayOrientation;
+        int target = useGravityOrientation ? gravityOrientation : displayOrientation;
         held = target;
         link.sensor(System.nanoTime(), ORIENTATION, target, 0, 0);
     }
 
     private int effectiveOrientation() {
-        return flatOrientation != 0 ? flatOrientation : displayOrientation;
+        return flatOrientation != 0 ? flatOrientation
+                : (useGravityOrientation ? gravityOrientation : displayOrientation);
     }
 
     /** Seeds the kernel's cached host orientation (for copyEvent) without emitting a HID event. */
@@ -619,13 +651,19 @@ final class MotionSensors implements SensorEventListener {
             // returning to Android's display-derived orientation (1..4) whenever upright.
             if (micros[ORIENTATION] == 0) return;
             int nextFlat = MotionAxes.flatFromGravity(e.values, G, flatOrientation);
-            boolean unchanged = nextFlat == flatOrientation;
+            int nextUpright = useGravityOrientation
+                    ? MotionAxes.uprightFromGravity(e.values, G, cachedPortraitRotation, gravityOrientation)
+                    : displayOrientation;
+            boolean unchanged = nextFlat == flatOrientation
+                    && (!useGravityOrientation || nextUpright == gravityOrientation);
             boolean forced = reportOrientation;
             if (unchanged && !forced) return;
             reportOrientation = false;
             flatOrientation = nextFlat;
+            if (useGravityOrientation) gravityOrientation = nextUpright;
             // First touch refreshes the last turn unless gravity actually changed.
-            int cur = unchanged && held == displayOrientation ? held : effectiveOrientation();
+            int baseOrient = useGravityOrientation ? gravityOrientation : displayOrientation;
+            int cur = unchanged && held == baseOrient ? held : effectiveOrientation();
             if (micros[ORIENTATION] != 0 && (cur != held || forced)) {
                 held = cur;
                 long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
