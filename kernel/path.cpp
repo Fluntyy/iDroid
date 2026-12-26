@@ -920,6 +920,7 @@ int link_fallback(const char* src, const char* dst, int error) {
   }
   if (macos_bomcopier_link(src, dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/true, error);
+  }
   if (container_path(src) && container_path(dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);
   }
