@@ -137,7 +137,7 @@ jobs:
           [ ! -d "$U/assets/share/Payload" ] || cp -R "$U/assets/share/Payload" build/guest-installer/share/
           rm -rf "$RUNNER_TEMP/beta"
 
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: gpu_dist
         with:
           path: build/gpu/dist
@@ -163,6 +163,12 @@ jobs:
           scripts/build-gpu.sh lib
           STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+
+      - uses: actions/cache/save@v6
+        if: steps.gpu_dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: gpu-dist-v2-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
       - name: Build patched gpu-host (origin/main + PR #5233 async release & one-way IPC)
         run: |

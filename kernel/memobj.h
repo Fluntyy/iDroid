@@ -23,9 +23,6 @@ void start_collector();
 // Stops and joins the background collector thread if started by this process (for tests).
 void stop_collector();
 
-// Optional host thread in the first process. Sleeps until a count-triggered scan.
-void* sweep_main(void*);
-
 // A memory entry port's kobject data: the entry's index, and above it the protections the
 // port does not give, as XNU's named entry keeps a protection of its own: an entry made read
 // only of a writable object, by its parent or from a mapping of it, is the same object here.
