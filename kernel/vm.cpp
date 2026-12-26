@@ -502,9 +502,18 @@ static int map_region(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t 
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     const bool heap = is_heap_tag(flags >> 24);
     if (heap) {
-      uint64_t hint = (addr >= kHeapRangeLo && addr < kHeapRangeHi) ? addr : kHeapRangeLo;
-      addr = allocate_in_ranges(len, align, kHeapRangeLo, kHeapRangeHi, hint,
-                                hint == kHeapRangeLo ? &g_heap_cur : nullptr, 0, 0, 0);
+      if (identity::mac() && !heap_fits_range(len, align)) {
+        // On macOS, heap-tagged reservations whose size or alignment can never fit in
+        // [kHeapRangeLo, kHeapRangeHi) (e.g. Bun's 32 GiB-aligned MarkedBlockCage with
+        // VM_MEMORY_TCMALLOC) search [kHeapRangeHi, g_guest_hi). Requests that can fit
+        // keep strict heap-range confinement.
+        uint64_t hint = (addr >= kHeapRangeHi && addr < g_guest_hi) ? addr : kHeapRangeHi;
+        addr = allocate_in_ranges(len, align, kHeapRangeHi, g_guest_hi, hint, nullptr, 0, 0, 0);
+      } else {
+        uint64_t hint = (addr >= kHeapRangeLo && addr < kHeapRangeHi) ? addr : kHeapRangeLo;
+        addr = allocate_in_ranges(len, align, kHeapRangeLo, kHeapRangeHi, hint,
+                                  hint == kHeapRangeLo ? &g_heap_cur : nullptr, 0, 0, 0);
+      }
     } else if (!identity::mac()) {
       uint64_t hint = (addr >= kGuestLo && addr < kDefaultRangeEnd) ? addr : kAllocHint;
       addr = allocate_in_ranges(len, align, kGuestLo, kDefaultRangeEnd, hint,
@@ -878,8 +887,14 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 bool write_held(uint64_t addr) {
   if (addr < g_held_lo.load() || addr >= g_held_hi.load()) return false;
   while (g_holding.load() == 1) shm::wait_raw(&g_holding, 1, 100 * 1000000ll);
-  // One taken while the range was held; a fault there long after it is another matter.
-  return monotonic_ns() - g_released_ns.load() < 2 * 1000000000ll;
+  // One taken while the range was held; a fault there long after it is another matter. A thread
+  // has one such fault at most: the next was taken since, and is the guest's own, or a CoW copy's
+  // where the address is used again.
+  const int64_t released = g_released_ns.load();
+  static thread_local int64_t retried = 0;
+  if (retried == released || monotonic_ns() - released >= 2 * 1000000000ll) return false;
+  retried = released;
+  return true;
 }
 
 namespace {

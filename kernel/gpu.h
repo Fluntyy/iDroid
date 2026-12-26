@@ -120,9 +120,10 @@ using Shown = gpulink::Shown;
 // kShown).
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback);
 // The calling thread carries iOS's frames (the compositor's render thread, `compositor`, or
-// an app's main thread): the host gives it the frame's performance hint (kernel/gpu_link.h's
-// kFrameThread). Nothing where there is no host.
-void frame_thread(bool compositor = false);
+// an app's main thread; `launch` requests immediate ADPF headroom for a cold-launching app):
+// the host gives it the frame's performance hint (kernel/gpu_link.h's kFrameThread). Returns
+// true when the host accepted the registration, false where there is no host or the RPC failed.
+bool frame_thread(bool compositor = false, bool launch = false);
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and
 // `not_before_ns` as present_surface's.
@@ -144,6 +145,8 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling = nullptr);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
+// A writer exported the surface before unlocking it. Refresh a cached GPU read.
+void surface_publish(uint32_t id);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Sat, 26 Dec 2026 17:23:10 +0000
+Subject: [PATCH] Vulkan: forward the GL provoking vertex mode
+
+Decode both modes of setProvokingVertexMode: in the runtime backend.
+Keep a refusal for last on devices without per-pipeline support.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/render.rs | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 2789a74538b753737f20fe80f84e81193557f9e8..c0391894c57e783a8cbfad9c6673d331963097e3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -120,10 +120,12 @@
+ //! - **The alpha test's reference** (`setAlphaTestReferenceValue:`) is rt's, which a state of
+ //!   rt's private alpha test reads at its draws. No state of the platform's has that test
+ //!   (`super::render_pipeline`'s private state has none), so no draw reads the reference.
++//! - **Provoking vertex**: 0 selects Metal's first vertex, 1 GL's last. The latter remains
++//!   unbuilt on devices that cannot switch conventions between draws of one pass.
+ //! - **Unbuilt** ([`Unbuilt::RenderCommand`]), each encoding nothing, counted: tile
+ //!   dispatches, a resolve texture, and the private settings of other than Metal's default rt has
+-//!   none of (a point size, the provoking vertex, primitive restart disabled, the viewport
+-//!   transform disabled, vertex amplification, and an attachment marked cleared). So is a line
++//!   none of (a point size, primitive restart disabled, the viewport transform disabled, vertex
++//!   amplification, and an attachment marked cleared). So is a line
+ //!   width other than 1, which is set nowhere, so the encoder's later lines draw 1 pixel wide: rt
+ //!   keeps such a width but refuses each draw of lines under it (`Gap::Draw` of `LineWidth`),
+ //!   which would draw them not at all.
+@@ -717,7 +719,6 @@ impl RtRenderEncoder {
+             | RenderCmd::DispatchThreadsPerTileInRegion { .. }
+             | RenderCmd::DispatchThreadsPerTileInRegionIndex { .. }
+             | RenderCmd::SetPointSize { .. }
+-            | RenderCmd::SetProvokingVertexMode { .. }
+             | RenderCmd::SetVertexAmplificationMode { .. }
+             | RenderCmd::SetDepthCleared
+             | RenderCmd::SetStencilCleared => return Err(Stop::Unbuilt(Unbuilt::RenderCommand)),
+@@ -732,6 +733,16 @@ impl RtRenderEncoder {
+             RenderCmd::SetAlphaTestReferenceValue { reference_value } => {
+                 e.set_alpha_test_reference_value(reference_value);
+             }
++            RenderCmd::SetProvokingVertexMode { mode } => {
++                let last = match mode {
++                    0 => false,
++                    1 => true,
++                    _ => return Err(Stop::Metal("a provoking vertex mode")),
++                };
++                if !e.set_provoking_vertex_last(last) {
++                    return Err(Stop::Unbuilt(Unbuilt::RenderCommand));
++                }
++            }
+             RenderCmd::SetLineWidth { line_width } => unbuilt_unless(line_width == 1.0)?,
+             RenderCmd::SetTessellationFactorScale { scale } => {
+                 e.set_tessellation_factor_scale(scale);

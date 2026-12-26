@@ -1,10 +1,11 @@
 # Builds the forked iDroid APK on top of upstream tiann/iDroid beta release binaries:
-# - ikernel, fwprep (DSC migration + statusd + Dynamic Island), libidroidpanel.so, and Java
-#   app compile on ubuntu-24.04 (~2 minutes).
-# - arm64e guest/status (idroid-statusd) compiles on macos-15-intel and is cached by source
-#   hash so subsequent edits skip macOS completely.
-# - Untouched GPU host/driver libraries (Turnip + PanVK), Metal bundles, gamepad filter,
-#   camera/audio/location/dns/installd artifacts are staged from the official beta APK (sha256-verified).
+# - ikernel, fwprep (DSC migration + iPhone 18 Pro Max profile), libidroidpanel.so, and Java
+#   app compile on ubuntu-24.04.
+# - Patched libreims_vgpu.so (cached by gpu/sources.lock + gpu/patches/**) and patched
+#   libgpuhost.so compile on ubuntu-24.04.
+# - Untouched driver libraries (Turnip + PanVK), Metal bundles, gamepad filter,
+#   camera/airplay/audio/location/dns/cellular/stopwatch/installd artifacts are staged from
+#   the official beta APK (sha256-verified).
 name: APK
 
 on:
@@ -24,65 +25,12 @@ permissions:
 env:
   NDK_VERSION: 29.0.14206865
   BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: 3902bdfad372e453916e503158183d69e9e4e0b200e26777fa364cbac604f23d
+  BETA_APK_SHA256: 9ce210c0cb3a78f917d39f07fdce26bbd92858ebd5fde87b9916e94993d19615
 
 jobs:
-  status-kept:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      key: ${{ steps.key.outputs.key }}
-      hit: ${{ steps.kept.outputs.cache-hit }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: key
-        run: |
-          echo "key=status-v1-${{ hashFiles('guest/status/**', 'scripts/build-status.sh') }}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/status-bundle
-          key: ${{ steps.key.outputs.key }}
-          lookup-only: true
-
-  status-macos:
-    needs: status-kept
-    if: needs.status-kept.outputs.hit != 'true'
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - name: Select latest Xcode
-        run: |
-          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
-          test -n "$XCODE_APP"
-          DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          uname -m
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
-      - name: Build guest/status
-        run: scripts/build-status.sh
-      - name: Pack status archive
-        run: |
-          mkdir -p build/status-bundle
-          tar -cf build/status-bundle/status.tar -C build guest-status
-      - uses: actions/cache/save@v6
-        with:
-          path: build/status-bundle
-          key: ${{ needs.status-kept.outputs.key }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: status-bundle
-          path: build/status-bundle
-          retention-days: 1
-          if-no-files-found: error
-
   build:
-    needs: [status-kept, status-macos]
-    if: always() && !cancelled() && needs.status-kept.result == 'success' && (needs.status-macos.result == 'success' || needs.status-macos.result == 'skipped')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,35 +59,13 @@ jobs:
           (cd tools/fwprep && ./with-apfs.sh test ./...)
           python3 scripts/check-translations.py
 
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/status-bundle
-          key: ${{ needs.status-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: status-bundle
-          path: build/status-bundle
-      - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          path: build/status-bundle
-          key: ${{ needs.status-kept.outputs.key }}
-      - name: Stage guest/status
-        run: |
-          tar -xf build/status-bundle/status.tar -C build
-          file_st=$(file build/guest-status/idroid-statusd)
-          echo "$file_st"
-          echo "$file_st" | grep -q "arm64e"
-
       - uses: actions/cache@v6
         id: beta_apk
         with:
           path: build/upstream-beta
-          key: upstream-beta-apk-3902bdfad3
+          key: upstream-beta-apk-9ce210c0cb
 
-      - name: Stage upstream beta guest bundles, GPU host & Turnip/PanVK drivers
+      - name: Stage upstream beta guest bundles, drivers & daemons
         run: |
           set -euo pipefail
           mkdir -p build/upstream-beta
@@ -157,7 +83,8 @@ jobs:
             build/gpu/host/bin build/gpu/host/lib build/gpu/driver \
             build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
             build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
-            build/guest-installer/share build/guest-dns build/guest-location
+            build/guest-installer/share build/guest-dns build/guest-location \
+            build/guest-cellular build/guest-stopwatch/native-clock-phone build/guest-stopwatch/native-clock-watch
 
           for so in "$U/lib/arm64-v8a/"*.so; do
             base=$(basename "$so")
@@ -189,6 +116,7 @@ jobs:
           [ ! -d "$U/assets/gpu-watch/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
           [ ! -d "$U/assets/gpu-mac/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
           cp "$U/assets/camera/ISP.mediacapture" build/camera/
+          [ ! -f "$U/assets/daemons/idroid-camera-zoom.dylib" ] || cp "$U/assets/daemons/idroid-camera-zoom.dylib" build/camera/
           cp "$U/assets/airplay/H264H7.videoencoder" build/guest-airplay/H264H7.videoencoder
           cp -R "$U/assets/audio/iDroidAudio.driver" build/guest-audio/
           [ ! -d "$U/assets/audio-mac/iDroidAudio.driver" ] || cp -R "$U/assets/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
@@ -196,10 +124,16 @@ jobs:
           cp "$U/assets/daemons/idroid-installd" "$U/assets/daemons/idroid-pkgclient" \
              "$U/assets/daemons/idroid-map-snapshot.dylib" "$U/assets/daemons/idroid-sensors.dylib" \
              build/guest-installer/
+          [ ! -f "$U/assets/daemons/idroid-airdrop.dylib" ] || cp "$U/assets/daemons/idroid-airdrop.dylib" build/guest-installer/
+          [ ! -f "$U/assets/daemons/idroid-status-bar.dylib" ] || cp "$U/assets/daemons/idroid-status-bar.dylib" build/guest-installer/
           [ ! -f "$U/assets/daemons-mac/idroid-mac-input" ] || cp "$U/assets/daemons-mac/idroid-mac-input" build/guest-installer/idroid-mac-input
           cp "$U/assets/daemons/idroid-dns" build/guest-dns/idroid-dns
           [ ! -f "$U/assets/daemons-mac/idroid-dns" ] || cp "$U/assets/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
           cp "$U/assets/daemons/idroid-location" build/guest-location/idroid-location
+          [ ! -f "$U/assets/daemons-mac/idroid-location" ] || cp "$U/assets/daemons-mac/idroid-location" build/guest-location/idroid-location-mac
+          [ ! -f "$U/assets/cellular/idroid-cellular" ] || cp "$U/assets/cellular/idroid-cellular" build/guest-cellular/idroid-cellular
+          [ ! -f "$U/assets/native-clock-phone/idroid-stopwatch.dylib" ] || cp "$U/assets/native-clock-phone/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-phone/idroid-stopwatch.dylib
+          [ ! -f "$U/assets/native-clock-watch/idroid-stopwatch.dylib" ] || cp "$U/assets/native-clock-watch/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-watch/idroid-stopwatch.dylib
           [ ! -d "$U/assets/share/Payload" ] || cp -R "$U/assets/share/Payload" build/guest-installer/share/
           rm -rf "$RUNNER_TEMP/beta"
 
@@ -207,7 +141,7 @@ jobs:
         id: gpu_dist
         with:
           path: build/gpu/dist
-          key: gpu-dist-v1-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+          key: gpu-dist-v2-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
       - uses: actions/cache@v6
         if: steps.gpu_dist.outputs.cache-hit != 'true'
@@ -215,11 +149,11 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-gpu-v1-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          key: cargo-gpu-v2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
           restore-keys: |
-            cargo-gpu-v1-
+            cargo-gpu-v2-
 
-      - name: Build patched libreims_vgpu.so (reims-vgpu #318/#320/#321/#4011/#4231, metal2vulkan #4011/#3739/#4296)
+      - name: Build patched libreims_vgpu.so (origin/main #4631 + PR #5283 GL provoking vertex)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -230,7 +164,7 @@ jobs:
           STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
 
-      - name: Build patched gpu-host (v0.12 #4240/#4390 + #4381/#3625)
+      - name: Build patched gpu-host (origin/main + PR #5233 async release & one-way IPC)
         run: |
           set -euo pipefail
           scripts/build-gpu.sh host
@@ -256,7 +190,7 @@ jobs:
           scripts/build-apk.sh | tee build/apk.log
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
-          for req in lib/arm64-v8a/libidroid_vulkan.so lib/arm64-v8a/libvulkan_freedreno.so lib/arm64-v8a/libvulkan_panfrost.so assets/airplay/H264H7.videoencoder assets/daemons/idroid-statusd; do
+          for req in lib/arm64-v8a/libidroid_vulkan.so lib/arm64-v8a/libvulkan_freedreno.so lib/arm64-v8a/libvulkan_panfrost.so assets/airplay/H264H7.videoencoder assets/daemons/idroid-camera-zoom.dylib assets/cellular/idroid-cellular; do
             grep -q "${req}\$" build/apk-contents.txt ||
               { echo "::error::APK has no $req"; exit 1; }
           done
@@ -275,14 +209,18 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection and guest failure diagnostics
+      - name: Panel unit tests
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker AudioCatchUp PhantomGuide; do
-            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
-            java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker AudioCatchUp PhantomGuide CameraSelection CellularMapping; do
+            if [ -f "tests/android/${test}Test.java" ]; then
+              javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+              java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+            fi
           done
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/host/MotionAxesTest.java
+          java -cp "build/panel-tests:$CP" dev.idroid.panel.MotionAxesTest
 
       - name: TV remote
         run: |

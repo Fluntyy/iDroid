@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Sat, 26 Dec 2026 17:23:10 +0000
+Subject: [PATCH] Runtime: select the last provoking vertex per pipeline
+
+GL encoders can change the flat shading convention between draws.
+Enable VK_EXT_provoking_vertex only when both last-vertex selection
+and per-pipeline mode are supported. Keep the mode in the raster
+key, including pre-rasterization libraries, and test first/last/first
+in a single pass. Bump RUNTIME_VERSION to 2718 for the new draw state.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ crates/metal2vulkan-runtime/README.md         | 10 ++++
+ crates/metal2vulkan-runtime/src/device.rs     |  4 ++
+ crates/metal2vulkan-runtime/src/floor.rs      | 35 ++++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs     | 15 ++++--
+ .../src/render_encoder.rs                     | 20 ++++++++
+ .../src/tests/feature_enables.rs              |  2 +
+ .../src/tests/flat_center.rs                  | 42 +++++++++++++++--
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 47 +++++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 9 files changed, 168 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910e9ac8746 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -10159,6 +10159,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_maintenance8` | device, where listed | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand, through the optional feature `maintenance8` below |
+ | `VK_EXT_extended_dynamic_state` | device, where listed | no state and no form of the runtime's: every render pipeline's dynamic state is Vulkan 1.3's. Enabled, with the extended-dynamic-state feature below, for a driver that keys work of its own on it (Extended dynamic state, below) |
+ | `VK_EXT_sample_locations` | device, where listed | a render pass's sample positions (`RenderPassDescriptor::sample_positions`), as the dynamic sample locations of pipelines made for them, where its properties hold what `Device::programmable_sample_positions_supported` asks; it has no feature |
++| `VK_EXT_provoking_vertex` | device, with per-pipeline mode | last-vertex flat interpolation for GL |
+ | `VK_EXT_custom_border_color` | device, where reported from the image | Vulkan requires it of a device that enables the border swizzle below; none of its features is enabled |
+ | `VK_EXT_border_color_swizzle` | device, where reported from the image | an opaque-black border sampled through a view whose component mapping is not the identity, defined and read through that mapping (Border swizzle, below) |
+ | `VK_EXT_device_generated_commands` | device, with indirect command buffers | an indirect command buffer's execution, through `deviceGeneratedCommands`, enabled where the device reports it with the limits an execution needs (Indirect command buffers, above) |
+@@ -10859,6 +10860,15 @@ every argument through its storage buffer):
+ 
+ Each kernel's outputs are the same in both forms, and a dispatch writes the same sets in both.
+ 
++### Provoking vertex
++
++A GL encoder can switch modes between draws in one pass. Enable this extension only
++when both `provokingVertexLast` and `provokingVertexModePerPipeline` are true.
++
++| Provoking-vertex feature | Structure | Used for |
++|---|---|---|
++| `provokingVertexLast` | `VkPhysicalDeviceProvokingVertexFeaturesEXT` | flat attributes from the last vertex |
++
+ ### Border swizzle
+ 
+ Where the device lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage`,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..f353dc14144562b1f4b186a43602661a3b88e5b9 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1059,6 +1059,7 @@ impl Device {
+             mut local_read,
+             mut divisor,
+             mut raster_order,
++            mut provoking,
+             mut border_swizzle,
+             mut linear_attachment,
+             mut fault,
+@@ -1139,6 +1140,9 @@ impl Device {
+         {
+             features = features.push_next(&mut divisor);
+         }
++        if enabled(ash::ext::provoking_vertex::NAME) {
++            features = features.push_next(&mut provoking);
++        }
+         if enabled(ash::ext::border_color_swizzle::NAME) {
+             features = features.push_next(&mut border_swizzle);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 8b608a39c88e46cc23401591eabdac7c0467d8a2..3ff7d2e950eb49b01a9538f887ba325cfc03e3be 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -420,6 +420,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+     } else if name == ash::khr::dynamic_rendering_local_read::NAME {
+         Some(VkExtension::KhrDynamicRenderingLocalRead)
++    } else if name == ash::ext::provoking_vertex::NAME {
++        Some(VkExtension::ExtProvokingVertex)
+     } else if name == ash::ext::border_color_swizzle::NAME {
+         Some(VkExtension::ExtBorderColorSwizzle)
+     } else if name == ash::ext::custom_border_color::NAME {
+@@ -645,6 +647,8 @@ pub struct Features {
+     /// within a draw on every device): read where the device lists the extension, and enabled,
+     /// its colour feature alone, where [`Capabilities::raster_order`] holds.
+     pub raster_order: vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
++    /// Last-vertex flat interpolation for GL render encoders.
++    pub provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+     /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
+     /// where the device lists it, and enabled, both features, where it reports
+     /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
+@@ -751,6 +755,9 @@ macro_rules! feature {
+     (@structure raster_order) => {
+         "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
+     };
++    (@structure provoking) => {
++        "VkPhysicalDeviceProvokingVertexFeaturesEXT"
++    };
+     (@structure border_swizzle) => {
+         "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
+     };
+@@ -1159,6 +1166,11 @@ pub(crate) const RASTER_ORDER: &[Feature] = &[feature!(
+         => RasterizationOrderColorAttachmentAccess
+ )];
+ 
++/// GL can alternate first and last within a pass, so require per-pipeline mode.
++pub(crate) const PROVOKING_EXTENSIONS: &[&CStr] = &[ash::ext::provoking_vertex::NAME];
++pub(crate) const PROVOKING: &[Feature] =
++    &[feature!(provoking.provoking_vertex_last => ProvokingVertexLast)];
++
+ /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
+ /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
+ /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
+@@ -1276,6 +1288,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     QUAD_CONTROL,
+     PIXEL_INTERLOCK,
+     BARYCENTRICS,
++    PROVOKING,
+     BORDER_SWIZZLE,
+     LINEAR_ATTACHMENTS,
+     FAULT_REPORTS,
+@@ -1302,6 +1315,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+         .chain(OPTIONAL_EXTENSIONS)
+         .chain(ATTACHMENT_READ_EXTENSIONS)
+         .chain(RASTER_ORDER_EXTENSIONS)
++        .chain(PROVOKING_EXTENSIONS)
+         .chain(BORDER_SWIZZLE_EXTENSIONS)
+         .chain(BARYCENTRIC_EXTENSIONS)
+         .chain(INDIRECT_COMMANDS)
+@@ -1379,6 +1393,8 @@ pub(crate) struct Queried {
+     /// `VkPhysicalDeviceShaderTileImagePropertiesEXT`, read where the device lists
+     /// `VK_EXT_shader_tile_image`.
+     pub(crate) tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT<'static>,
++    /// Whether draws in one render pass may use different provoking vertices.
++    pub(crate) provoking: vk::PhysicalDeviceProvokingVertexPropertiesEXT<'static>,
+     /// The graphics pipeline libraries' properties, read where the device lists
+     /// `VK_EXT_graphics_pipeline_library`.
+     pub(crate) pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT<'static>,
+@@ -1906,6 +1922,7 @@ unsafe fn query(
+             time_domains: Default::default(),
+             generated_commands: crate::dgc::DgcProperties::default(),
+             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
++            provoking: vk::PhysicalDeviceProvokingVertexPropertiesEXT::default(),
+             pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+             driver_bugs: Vec::new(),
+         };
+@@ -1924,6 +1941,8 @@ unsafe fn query(
+             (queried.extensions.iter()).any(|name| name.as_c_str() == crate::dgc::NAME);
+         let tile_image_listed = (queried.extensions.iter())
+             .any(|name| name.as_c_str() == ash::ext::shader_tile_image::NAME);
++        let provoking_listed = (queried.extensions.iter())
++            .any(|name| name.as_c_str() == ash::ext::provoking_vertex::NAME);
+         let library_listed = (queried.extensions.iter())
+             .any(|name| name.as_c_str() == ash::ext::graphics_pipeline_library::NAME);
+         let mut properties =
+@@ -1934,6 +1953,9 @@ unsafe fn query(
+         if tile_image_listed {
+             properties = properties.push_next(&mut queried.tile_image);
+         }
++        if provoking_listed {
++            properties = properties.push_next(&mut queried.provoking);
++        }
+         if library_listed {
+             properties = properties.push_next(&mut queried.pipeline_library);
+         }
+@@ -1944,6 +1966,7 @@ unsafe fn query(
+         queried.driver_bugs = crate::driver_bugs::applying(&read, &queried.vulkan12);
+         queried.generated_commands.p_next = std::ptr::null_mut();
+         queried.tile_image.p_next = std::ptr::null_mut();
++        queried.provoking.p_next = std::ptr::null_mut();
+         queried.pipeline_library.p_next = std::ptr::null_mut();
+         // An extension's feature structure may be read only from a device that lists the
+         // extension; on another, its features stay false.
+@@ -1996,6 +2019,7 @@ unsafe fn query(
+             local_read,
+             divisor,
+             raster_order,
++            provoking,
+             border_swizzle,
+             linear_attachment,
+             fault,
+@@ -2050,6 +2074,9 @@ unsafe fn query(
+         if raster_order_listed {
+             features = features.push_next(&mut *raster_order);
+         }
++        if provoking_listed {
++            features = features.push_next(&mut *provoking);
++        }
+         if border_swizzle_listed {
+             features = features.push_next(&mut *border_swizzle);
+         }
+@@ -2106,6 +2133,7 @@ unsafe fn query(
+         local_read.p_next = std::ptr::null_mut();
+         divisor.p_next = std::ptr::null_mut();
+         raster_order.p_next = std::ptr::null_mut();
++        provoking.p_next = std::ptr::null_mut();
+         border_swizzle.p_next = std::ptr::null_mut();
+         linear_attachment.p_next = std::ptr::null_mut();
+         fault.p_next = std::ptr::null_mut();
+@@ -2281,6 +2309,12 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    let provoking = listed(ash::ext::provoking_vertex::NAME)
++        && device.provoking.provoking_vertex_mode_per_pipeline == vk::TRUE
++        && reported.provoking.provoking_vertex_last == vk::TRUE;
++    if provoking {
++        features.provoking.provoking_vertex_last = vk::TRUE;
++    }
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+@@ -2370,6 +2404,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+             .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
++            .chain(PROVOKING_EXTENSIONS.iter().filter(|_| provoking))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f620f7a5d 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -17,7 +17,7 @@
+ //!
+ //! What a `VkPipeline` bakes is what Vulkan 1.3 cannot leave dynamic: the content, the topology
+ //! class (point, line or triangle) of the draws it serves, the encoder's depth clip mode and
+-//! triangle fill mode, and whether its pass sets sample positions ([`Raster`]). Everything Metal
++//! triangle fill mode, the provoking vertex, and custom sample positions ([`Raster`]). Everything Metal
+ //! sets on the encoder that Vulkan 1.3 makes dynamic without a feature is dynamic state: the
+ //! viewports and scissors with their count, cull mode, front face, the primitive topology within
+ //! its class and primitive restart, the depth test, write and compare, the stencil test,
+@@ -974,7 +974,7 @@ fn within(stated: u32, (invocations, width): (u32, u32), multiple: u32) -> Optio
+ }
+ 
+ /// What the render encoder sets that a `VkPipeline` bakes: `setDepthClipMode:` and
+-/// `setTriangleFillMode:`, in `VkPipelineRasterizationStateCreateInfo`, which only
++/// `setTriangleFillMode:` and the provoking vertex in the rasterization state, which only
+ /// `VK_EXT_extended_dynamic_state3` makes dynamic, and the floor does not require it, and whether
+ /// its pass sets sample positions, which only a pipeline made with `sampleLocationsEnable` takes.
+ /// The default is Metal's, `Clip` and `Fill`, at the default positions.
+@@ -984,6 +984,8 @@ pub(crate) struct Raster {
+     pub(crate) clamp: bool,
+     /// `MTLTriangleFillModeLines`: `polygonMode` `LINE`.
+     pub(crate) lines: bool,
++    /// GL's last-vertex flat shading, baked into the pre-rasterization pipeline.
++    pub(crate) last_vertex: bool,
+     /// The pass rasterizes at positions of its own (`crate::positions`): the pipeline chains
+     /// `VkPipelineSampleLocationsStateCreateInfoEXT` with `sampleLocationsEnable`, the locations
+     /// its dynamic state (`VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT`), which the encoder records
+@@ -1004,8 +1006,7 @@ struct Cells {
+     /// The cells of the other `VkPipeline`s, each by its class's list topology and its raster
+     /// state, each made by the first draw that takes it: the line and the point class's at the
+     /// default raster state where the descriptor names neither, and those under other raster
+-    /// states. At most 15: the triangle or patch class's seven other raster states, and four of
+-    /// each other class. The lock is held to find or enter a cell, never across a make
++    /// states. The lock is held to find or enter a cell, never across a make
+     /// ([`Cells::later_cell`]).
+     later: Mutex<Vec<(vk::PrimitiveTopology, Raster, Arc<Main>)>>,
+ }
+@@ -3599,6 +3600,7 @@ impl RenderCompiled {
+         let raster = Raster {
+             clamp: raster.clamp,
+             lines: raster.lines && polygons,
++            last_vertex: raster.last_vertex && class != T::POINT_LIST,
+             positions: raster.positions,
+         };
+         // A pass with no input attachments cannot run a shader reading the alpha plane
+@@ -4117,6 +4119,11 @@ impl RenderCompiled {
+             .polygon_mode(polygon_mode)
+             .rasterizer_discard_enable(fixed.discard)
+             .line_width(1.0);
++        let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
++            .provoking_vertex_mode(vk::ProvokingVertexModeEXT::LAST_VERTEX);
++        if raster.last_vertex {
++            rasterization = rasterization.push_next(&mut provoking);
++        }
+         // Lines, of the line class or a triangle's edges under `Lines`, draw by Bresenham's rule,
+         // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
+         // Vulkan's Bresenham mode does not take
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..ccc2bca66cbc575badb5147d28c823acbb538d69 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3838,6 +3838,26 @@ impl RenderCommandEncoder {
+     /// ([`PrecisionNote::DeviceLineRasterization`]).
+     pub const LINE_NOTE: PrecisionNote = PrecisionNote::DeviceLineRasterization;
+ 
++    /// The private `setProvokingVertexMode:`: Metal defaults to first, GL to last.
++    /// A switch can happen between draws of the same pass and pipeline state.
++    /// Returns false without changing the mode if the device cannot select last.
++    #[must_use]
++    pub fn set_provoking_vertex_last(&mut self, last: bool) -> bool {
++        if last
++            && !self
++                .core
++                .translator
++                .profile()
++                .enabled()
++                .features
++                .contains(&metal2vulkan::device::VkFeature::ProvokingVertexLast)
++        {
++            return false;
++        }
++        self.raster.last_vertex = last;
++        true
++    }
++
+     /// `setTriangleFillMode:` for the encoder's later draws: `Fill`, Metal's default, or `Lines`,
+     /// each triangle's edges drawn as lines 1 pixel wide by Bresenham's rule, as the encoder's
+     /// lines are ([`LINE_NOTE`](Self::LINE_NOTE)), through a `VkPipeline` of the draw's class made
+diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+index b7b9f96c14faed317c92fbaa76606c19a83b363d..4a9f95c9b3d3161758f8564a935bf09d19ea1915 100644
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -99,6 +99,7 @@ fn every_feature_creation_enables_reaches_the_translator() {
+         *(feature.field)(&mut device.features) = vk::TRUE;
+     }
+     device.extensions = creation_extensions().map(CStr::to_owned).collect();
++    device.provoking.provoking_vertex_mode_per_pipeline = vk::TRUE;
+     device
+         .tile_image
+         .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+@@ -198,6 +199,7 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop()
+         *(feature.field)(&mut device.features) = vk::TRUE;
+     }
+     device.extensions = creation_extensions().map(CStr::to_owned).collect();
++    device.provoking.provoking_vertex_mode_per_pipeline = vk::TRUE;
+     device
+         .tile_image
+         .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+diff --git a/crates/metal2vulkan-runtime/src/tests/flat_center.rs b/crates/metal2vulkan-runtime/src/tests/flat_center.rs
+index 8ced949f3bb3595982fbb9e0b4448cf2634d76f1..53965dc34e6de0abaea3d9a050be13c8652c84a0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/flat_center.rs
++++ b/crates/metal2vulkan-runtime/src/tests/flat_center.rs
+@@ -6,7 +6,8 @@
+ //! fragment function reads the `float` under `air.center`, `air.flat` and the `uint` under
+ //! `air.flat`, `air.center` (and the other way round in a second function), and writes both to
+ //! colour 0 of an `RGBA32Uint` target. On every device each texel holds the first vertex's values,
+-//! 10.0 as its bits and 11: the triangle's provoking vertex, where a smooth `float` would hold
++//! 10.0 as its bits and 11, except in the middle columns drawn in last-vertex mode,
++//! where it holds 30.0 and 33. A smooth `float` would hold
+ //! values between 10 and 30 across the target. `llvm-as` assembles the functions; without it the
+ //! test skips visibly.
+ 
+@@ -131,6 +132,25 @@ define <4 x i32> @{name}(float %f, i32 %u) {{
+                 };
+                 draw(encoder.set_render_pipeline_state(&state));
+                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                let last = device
++                    .core()
++                    .translator
++                    .profile()
++                    .enabled()
++                    .features
++                    .contains(&metal2vulkan::device::VkFeature::ProvokingVertexLast);
++                // Redraw the right three quarters with GL's default, then restore
++                // Metal's default for the final quarter, without rebinding the state.
++                for (x, mode) in [(SIDE / 4, true), (3 * SIDE / 4, false)] {
++                    assert_eq!(encoder.set_provoking_vertex_last(mode), !mode || last);
++                    encoder.set_scissor_rect(crate::ScissorRect {
++                        x: u64::from(x),
++                        y: 0,
++                        width: u64::from(SIDE - x),
++                        height: u64::from(SIDE),
++                    });
++                    draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                }
+                 encoder.end_encoding();
+                 run(name, &command_buffer);
+                 let bytes = read(&color, 16);
+@@ -138,10 +158,24 @@ define <4 x i32> @{name}(float %f, i32 %u) {{
+                     .map(|w| u32::from_le_bytes(*w))
+                     .collect();
+                 let texels = words.as_chunks::<4>().0;
+-                let wrong = texels.iter().filter(|t| **t != want).count();
+-                println!("{name}: {case}: {wrong} wrong texels of {}", SIDE * SIDE);
++                let mismatches = || {
++                    texels.iter().enumerate().filter_map(|(i, t)| {
++                        let x = i as u32 % SIDE;
++                        let expected = if last && (SIDE / 4..3 * SIDE / 4).contains(&x) {
++                            [30.0f32.to_bits(), 33, 0, 0]
++                        } else {
++                            want
++                        };
++                        (*t != expected).then_some((t, expected))
++                    })
++                };
++                let wrong = mismatches().count();
++                println!(
++                    "{name}: {case}: last vertex supported={last}, {wrong} wrong texels of {}",
++                    SIDE * SIDE
++                );
+                 if wrong > 0 {
+-                    let first = texels.iter().find(|t| **t != want).expect("a wrong texel");
++                    let (first, want) = mismatches().next().expect("a wrong texel");
+                     misses.push(format!(
+                         "{case}: {wrong} texels, first {first:x?}, want {want:x?}"
+                     ));
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 192218778fc22c54759a0e4021a2cc06d8a85e45..922eea52095bcdd07b2ddeaa8dd8245fa51b7146 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -156,6 +156,7 @@ pub(super) fn at_the_floor() -> Queried {
+         time_domains: Default::default(),
+         generated_commands: crate::dgc::DgcProperties::default(),
+         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
++        provoking: vk::PhysicalDeviceProvokingVertexPropertiesEXT::default(),
+         pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+         driver_bugs: Vec::new(),
+     }
+@@ -1952,6 +1953,39 @@ fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
+     }
+ }
+ 
++#[test]
++fn last_vertex_requires_the_extension_feature_and_per_pipeline_modes() {
++    use metal2vulkan::device::{VkExtension, VkFeature};
++    let ext = ash::ext::provoking_vertex::NAME;
++    for mask in 0..8 {
++        let mut device = at_the_floor();
++        if mask & 1 != 0 {
++            device.extensions.push(ext.to_owned());
++        }
++        if mask & 2 != 0 {
++            device.features.provoking.provoking_vertex_last = vk::TRUE;
++        }
++        if mask & 4 != 0 {
++            device.provoking.provoking_vertex_mode_per_pipeline = vk::TRUE;
++        }
++        let caps = decide(&device).expect("optional feature");
++        let stated = crate::floor::shader_enables(&caps);
++        assert_eq!(caps.extensions.contains(&ext), mask == 7);
++        assert_eq!(
++            caps.features.provoking.provoking_vertex_last == vk::TRUE,
++            mask == 7
++        );
++        assert_eq!(
++            stated.features.contains(&VkFeature::ProvokingVertexLast),
++            mask == 7
++        );
++        assert_eq!(
++            stated.extensions.contains(&VkExtension::ExtProvokingVertex),
++            mask == 7
++        );
++    }
++}
++
+ /// A device that lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage` is
+ /// given the extension, `VK_EXT_custom_border_color` (which it requires: Vulkan's
+ /// `VUID-vkCreateDevice-ppEnabledExtensionNames-01387`), and both its features; one that lists it
+@@ -2513,6 +2547,11 @@ fn the_readme_states_the_floor() {
+                 .iter()
+                 .map(|name| (name, "device, with the feedback loop")),
+         )
++        .chain(
++            crate::floor::PROVOKING_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, with per-pipeline mode")),
++        )
+         .chain(
+             BORDER_SWIZZLE_EXTENSIONS
+                 .iter()
+@@ -2630,6 +2669,10 @@ fn the_readme_states_the_floor() {
+             ["Barycentric feature", "Structure", "Used for"],
+             BARYCENTRICS,
+         ),
++        (
++            ["Provoking-vertex feature", "Structure", "Used for"],
++            crate::floor::PROVOKING,
++        ),
+         (
+             ["Border-swizzle feature", "Structure", "Used for"],
+             BORDER_SWIZZLE,
+@@ -2850,6 +2893,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut local_read,
+             mut raster_order,
+             mut divisor,
++            mut provoking,
+             mut border_swizzle,
+             mut linear_attachment,
+             mut fault,
+@@ -2913,6 +2957,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         {
+             features = features.push_next(&mut divisor);
+         }
++        if enabled(ash::ext::provoking_vertex::NAME) {
++            features = features.push_next(&mut provoking);
++        }
+         if enabled(ash::ext::border_color_swizzle::NAME) {
+             features = features.push_next(&mut border_swizzle);
+         }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
