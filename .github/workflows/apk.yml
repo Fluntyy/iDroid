@@ -155,6 +155,8 @@ jobs:
 
       - name: Build patched libreims_vgpu.so (97075175 DMA_BUF/AHB + #5405 + #5283 + TibiaME log)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
+        env:
+          GPU_ALLOW_REBASED: "1"
         run: |
           set -euo pipefail
           rm -rf build/gpu/dist
