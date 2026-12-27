@@ -2130,6 +2130,43 @@ bool test_suspended_pthread_get_state_before_resume() {
   return true;
 }
 
+// thread_suspend and thread_terminate send their signal again every 2 ms. A thread that cannot
+// take one meanwhile (here: it blocks them) finds them all at once, and they must fit its stack.
+template <int (*kStop)(uint32_t)>
+bool test_stop_signal_burst() {
+  using namespace idroid;
+  thread_prepare();
+  install_signal_handlers();
+  static std::atomic<uint32_t> port;
+  static std::atomic<int> step;
+  std::thread t([] {
+    ThreadHost* th = thread_prepare();
+    sigset_t held;
+    sigemptyset(&held);
+    sigaddset(&held, kSuspendSignal);
+    sigaddset(&held, kTerminateSignal);
+    pthread_sigmask(SIG_BLOCK, &held, nullptr);
+    const uint32_t name = ipc::kobject_port(mig::Kobj::kThread, 0);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(name, mig::Kobj::kThread), __ATOMIC_RELEASE);
+    __atomic_store_n(&th->thread_port, name, __ATOMIC_RELEASE);
+    port = name;
+    while (step.load() == 0) usleep(1000);
+    pthread_sigmask(SIG_UNBLOCK, &held, nullptr);
+    step = 2;
+    for (;;) pause();
+  });
+  t.detach();
+  while (!port.load()) usleep(1000);
+  const int rc = kStop(port.load());
+  step = 1;
+  for (int i = 0; i < 500 && step.load() != 2; ++i) usleep(10000);
+  if (rc != 5 || step.load() != 2) {
+    fprintf(stderr, "stop signal burst: rc=%d step=%d\n", rc, step.load());
+    return false;
+  }
+  return true;
+}
+
 bool test_task_hold_startup_suspend_and_get_state() {
   using namespace idroid;
   thread_prepare();
@@ -2467,6 +2504,8 @@ int main() {
   if (!run_in_fork(test_suspended_pthread_get_state_before_resume)) return 1;
   if (!run_in_fork(test_task_hold_startup_suspend_and_get_state)) return 1;
   if (!run_in_fork(test_ulock_unfair_fast_paths)) return 1;
+  if (!run_in_fork(test_stop_signal_burst<idroid::thread_suspend_port>)) return 1;
+  if (!run_in_fork(test_stop_signal_burst<idroid::thread_terminate_port>)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};
   if (!delivered(1)) return 1;
   auto child = proc::fork();

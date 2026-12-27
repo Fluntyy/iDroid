@@ -46,7 +46,7 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+    static void install(Context c, File root, boolean enableCamera, boolean enablePackages,
                         boolean islandFill, boolean lockScreen,
                         boolean islandActive, String panelSpec, String deviceModel) {
         Device device = Device.current(c);
@@ -90,9 +90,22 @@ final class GuestFiles {
         if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
+        // Before the launch daemons: Irisin's is among them from the first boot that has it.
+        // Preserve a legacy Sileo bootstrap (/var/jb/.installed_dopamine) without wiping it.
+        File downloads = PackageDownload.dir(root.getParentFile());
+        try {
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            PackageBootstrap.installOrRefresh(enablePackages ? PackageDownload.archive(fwprep, downloads) : null,
+                    root, enablePackages, GuestFiles::setGuestMode);
+            if (PackageBootstrap.isInstalled(root)) PackageDownload.clear(downloads);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot prepare rootless bootstrap", e);
+            // Not to be tried again at every boot: Settings shows it off and downloads again.
+            if (!PackageBootstrap.isActive(root)) PackageDownload.reject(downloads);
+        }
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
-        boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
+        boolean jobsReady = daemonJobs(c, root, enablePackages && PackageBootstrap.isActive(root),
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
                 device == Device.PHONE ? (lockScreen ? "yes" : "no") : null,
                 device == Device.PHONE ? panelSpec : null,
@@ -106,17 +119,6 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
-        File downloads = SileoDownload.dir(root.getParentFile());
-        try {
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
-                    root, enableSileo, GuestFiles::setGuestMode);
-            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot prepare rootless bootstrap", e);
-            // Not to be tried again at every boot: Settings shows it off and downloads again.
-            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
-        }
     }
 
     /**

@@ -2,7 +2,7 @@
 
 package main
 
-// Launch daemons of packages. A package of the rootless bootstrap (the opt-in Sileo
+// Launch daemons of packages. A package of the rootless bootstrap (the opt-in package manager
 // setting) that carries a daemon puts its job in /var/jb/Library/LaunchDaemons, as on a
 // jailbroken device, where a jailbreak's launchctl loads it. Here launchd reads its jobs
 // from /System/Library/xpc/launchd.plist only, so `fwprep job -packages`, which the app
@@ -242,8 +242,19 @@ const (
 	tweakDaemonNameSize = 48
 )
 
+func isGlobalTweakBundle(id string) bool {
+	switch id {
+	case "*", "com.apple.UIKit", "com.apple.Foundation", "com.apple.CoreFoundation",
+		"com.apple.Security", "com.apple.CoreGraphics":
+		return true
+	default:
+		return false
+	}
+}
+
 func tweakDaemons(root string) []string {
 	seen := map[string]bool{}
+	injectAll := false
 	for _, dir := range []string{"usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"} {
 		dir = filepath.Join(root, "private/var/jb", dir)
 		entries, err := os.ReadDir(dir) // (the second is a link to the first where the app has made it one)
@@ -273,6 +284,27 @@ func tweakDaemons(root string) []string {
 			}
 			filter, _ := doc["Filter"].(map[string]any)
 			executables, _ := filter["Executables"].([]any)
+			bundles, _ := filter["Bundles"].([]any)
+			classes, _ := filter["Classes"].([]any)
+			if len(filter) == 0 || len(classes) > 0 {
+				fmt.Printf("tweak %s: requests global app injection\n", name)
+				injectAll = true
+			}
+			for _, x := range bundles {
+				b, _ := x.(string)
+				if b == "" {
+					continue
+				}
+				if isGlobalTweakBundle(b) {
+					fmt.Printf("tweak %s: requests global bundle %s\n", name, b)
+					injectAll = true
+				} else if strings.EqualFold(b, "com.apple.springboard") {
+					if !seen["SpringBoard"] {
+						fmt.Printf("tweak %s: asks for SpringBoard\n", name)
+					}
+					seen["SpringBoard"] = true
+				}
+			}
 			for _, x := range executables {
 				exe, _ := x.(string)
 				if exe == "" || strings.ContainsAny(exe, "/\n\r\x00") || len(exe) >= tweakDaemonNameSize ||
@@ -286,15 +318,20 @@ func tweakDaemons(root string) []string {
 			}
 		}
 	}
-	names := make([]string, 0, len(seen))
+	names := make([]string, 0, len(seen)+1)
+	if injectAll {
+		names = append(names, "*")
+	}
+	rest := make([]string, 0, len(seen))
 	for name := range seen {
-		names = append(names, name)
+		rest = append(rest, name)
 	}
-	sort.Strings(names)
-	if len(names) > tweakDaemonsMax {
-		fmt.Printf("tweaks ask for %d daemons: only the first %d are listed\n", len(names), tweakDaemonsMax)
-		names = names[:tweakDaemonsMax]
+	sort.Strings(rest)
+	if len(rest) > tweakDaemonsMax {
+		fmt.Printf("tweaks ask for %d daemons: only the first %d are listed\n", len(rest), tweakDaemonsMax)
+		rest = rest[:tweakDaemonsMax]
 	}
+	names = append(names, rest...)
 	return names
 }
 

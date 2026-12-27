@@ -290,9 +290,32 @@ func TestSyncTweakDaemons(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, err := os.ReadFile(list)
-		if err != nil || string(raw) != "akd\nbackboardd\nmediaserverd\n" {
+		if err != nil || string(raw) != "SpringBoard\nakd\nbackboardd\nmediaserverd\n" {
 			t.Fatalf("list = %q, %v", raw, err)
 		}
+	}
+	// AuthCompat-style targeted filter must NOT emit "*"; global UIKit filter MUST emit "*".
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tweak("AuthCompat", `{ Filter = { Bundles = ( "com.apple.AppStore" ); Executables = ( "AppStore", "akd" ); }; }`, true)
+	if err := syncTweakDaemons(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(list)
+	if err != nil || string(raw) != "AppStore\nakd\n" {
+		t.Fatalf("AuthCompat list = %q, %v", raw, err)
+	}
+	tweak("GlobalUIKit", `{ Filter = { Bundles = ( "com.apple.UIKit" ); }; }`, true)
+	if err := syncTweakDaemons(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(list)
+	if err != nil || string(raw) != "*\nAppStore\nakd\n" {
+		t.Fatalf("GlobalUIKit list = %q, %v", raw, err)
 	}
 	// The setting off: no list, and none to remove the next time.
 	for range 2 {

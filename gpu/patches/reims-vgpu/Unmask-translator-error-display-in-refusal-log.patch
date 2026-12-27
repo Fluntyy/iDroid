@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Fork <idroid@local>
+Date: Sun, 27 Dec 2026 23:59:00 +0700
+Subject: [PATCH] Log full Display text for translator refusals alongside structure
+
+Shows the exact AIR metadata key / saw operand in gpu-host.log when a
+shader pipeline (e.g. TibiaME's OpenGL ES #main) fails translation.
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index 0000000000..0000000000 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -535,7 +535,7 @@ impl std::fmt::Display for Said<'_> {
+             rt::Error::Translation { error, .. } => {
+                 write!(
+                     f,
+-                    "the translator refused it: {}",
++                    "the translator refused it: {} ({error})",
+                     translator_structure(error)
+                 )
+             }
+-- 
+2.47.0

@@ -225,8 +225,12 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device == Device.PHONE
-                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        boolean legacySileo = !safe && device == Device.PHONE
+                && !panelPrefs.contains(PackageBootstrap.ENABLED + device.model)
+                && panelPrefs.getBoolean("sileo_enabled_" + device.model, false)
+                && PackageBootstrap.isOlder(root);
+        boolean packagesSetting = !safe && device == Device.PHONE
+                && (legacySileo || panelPrefs.getBoolean(PackageBootstrap.ENABLED + device.model, false));
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
@@ -264,13 +268,13 @@ final class Kernel {
         final String phoneDeviceModel = device == Device.PHONE
                 ? (overrideModel != null ? overrideModel : "iPhone19,3") : null;
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
-        // startup; overlap them on a worker thread and join before reading camera/Sileo state.
+        // startup; overlap them on a worker thread and join before reading camera/package state.
         Runnable guestPrep = () -> {
             // A safe boot leaves the Lock Screen off, so recovery is never behind a
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen,
+            GuestFiles.install(c, root, camera, packagesSetting, islandFill, lockScreen,
                     islandActive, phonePanelSpec, phoneDeviceModel);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
@@ -293,9 +297,11 @@ final class Kernel {
         boolean displayReady = CarPlay.enabled(c);
         boolean enableIap = regularPhone && (carPlay == BootStats.CarPlayMode.BLUETOOTH || displayReady);
         if (enableIap) cmd.add(displayReady ? "--carplay" : "--carplay-bluetooth");
-        boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
-        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
-        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        boolean packages = packagesSetting && PackageBootstrap.isActive(root);
+        boolean tweaks = packages && (legacySileo
+                ? panelPrefs.getBoolean("tweaks_enabled_" + device.model, false)
+                : panelPrefs.getBoolean(PackageBootstrap.TWEAKS_ENABLED + device.model, false));
+        if (packages && !extra.contains("--packages")) cmd.add("--packages");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
         if (device == Device.MAC) {
             cmd.add("--panel");

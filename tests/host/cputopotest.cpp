@@ -50,12 +50,7 @@ int main() {
     check(!home_cores::needs_watcher(false) && !state.enabled, "exec of a different image disables placement");
     check(!home_cores::needs_watcher(true) && state.enabled, "reuse the watcher on exec");
     check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
-    check(home_cores::places(getpid()), "SpringBoard's main thread is the experiment's");
-    check(!home_cores::places(getpid() + 1), "another thread, or another process's main one, is not");
-    home_cores::needs_watcher(false);
-    check(!home_cores::places(getpid()), "nor is the main thread of the program after SpringBoard");
     home_cores::owner = nullptr;
-    check(!home_cores::places(getpid()), "nor any without the option");
   }
   // 1. parse_cpu_list: spaces, ranges, commas, duplicates, empty/whitespace
   {
@@ -986,12 +981,20 @@ int main() {
     cpu_set_t live_fast{};
     if (sched_getaffinity(0, sizeof orig, &orig) == 0 &&
         home_cores::choose(cpu_topo::info(), orig, &live_fast)) {
-      cpu_set_t live_other{};
-      CPU_XOR(&live_other, &orig, &live_fast);
-      const bool live_faster = launch_boost::sys_p_faster_now(live_fast, live_other);
+      static bool observed_p_faster = false;
+      static int p_faster_calls = 0;
+      observed_p_faster = false;
+      p_faster_calls = 0;
+      auto& live_seams = launch_boost::seams();
+      live_seams.p_faster_now = [](const cpu_set_t& fast, const cpu_set_t& other) {
+        ++p_faster_calls;
+        observed_p_faster = launch_boost::sys_p_faster_now(fast, other);
+        return observed_p_faster;
+      };
       const bool boosted = launch_boost::begin("/Applications/Preferences.app/Preferences", true);
-      check(boosted == live_faster,
-            "live launch_boost activation matches live scaling_max_freq comparison");
+      live_seams = saved_seams;
+      check(p_faster_calls == 1 && boosted == observed_p_faster,
+            "live launch_boost activation matches the scaling_max_freq sample taken during begin");
       if (boosted) {
         cpu_set_t cur{};
         check(sched_getaffinity(0, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &live_fast),

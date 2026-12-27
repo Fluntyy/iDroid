@@ -25,7 +25,7 @@ permissions:
 env:
   NDK_VERSION: 29.0.14206865
   BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: 9ce210c0cb3a78f917d39f07fdce26bbd92858ebd5fde87b9916e94993d19615
+  BETA_APK_SHA256: 8078272ab3f66068a1e06c0e84e621e13f332866d3c3e5680f82d1ba7e44340c
 
 jobs:
   build:
@@ -63,7 +63,7 @@ jobs:
         id: beta_apk
         with:
           path: build/upstream-beta
-          key: upstream-beta-apk-9ce210c0cb
+          key: upstream-beta-apk-8078272ab3
 
       - name: Stage upstream beta guest bundles, drivers & daemons
         run: |
@@ -121,7 +121,7 @@ jobs:
           cp -R "$U/assets/audio/iDroidAudio.driver" build/guest-audio/
           [ ! -d "$U/assets/audio-mac/iDroidAudio.driver" ] || cp -R "$U/assets/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
           [ ! -d "$U/assets/gamepad/GamepadOutput.plugin" ] || cp -R "$U/assets/gamepad/GamepadOutput.plugin" build/guest-gamepad/
-          cp "$U/assets/daemons/idroid-installd" "$U/assets/daemons/idroid-pkgclient" \
+          cp "$U/assets/daemons/idroid-installd" \
              "$U/assets/daemons/idroid-map-snapshot.dylib" "$U/assets/daemons/idroid-sensors.dylib" \
              build/guest-installer/
           [ ! -f "$U/assets/daemons/idroid-airdrop.dylib" ] || cp "$U/assets/daemons/idroid-airdrop.dylib" build/guest-installer/
@@ -153,7 +153,7 @@ jobs:
           restore-keys: |
             cargo-gpu-v2-
 
-      - name: Build patched libreims_vgpu.so (origin/main #4631 + PR #5283 GL provoking vertex)
+      - name: Build patched libreims_vgpu.so (97075175 DMA_BUF/AHB + #5405 + #5283 + TibiaME log)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -170,7 +170,7 @@ jobs:
           path: build/gpu/dist
           key: gpu-dist-v2-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
-      - name: Build patched gpu-host (origin/main + PR #5233 async release & one-way IPC)
+      - name: Build patched gpu-host (97075175 shared-mem RPC/AHB/DMA_BUF + #5405)
         run: |
           set -euo pipefail
           scripts/build-gpu.sh host

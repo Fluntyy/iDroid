@@ -2,6 +2,8 @@
 
 #include "memobj.h"
 
+#include "gpu.h"
+
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1964,10 +1966,11 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr) {
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
-  if (!len || g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  if (!len) return false;
+  bool changed = gpu::prepare_write(addr, len);
+  if (g_cow_count.load(std::memory_order_relaxed) == 0) return changed;
   uint64_t hi = addr + len;
-  if (hi < addr) return false;
-  bool changed = false;
+  if (hi < addr) return changed;
   LocalGuard lg;
   for (int i = g_local_used - 1; i >= 0; --i) {
     LocalMap& m = g_local[i];

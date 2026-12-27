@@ -40,6 +40,8 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 bool has_host();
 // The immutable boot-time liveness descriptor, inherited by guest forks.
 bool is_host_pidfd(int fd);
+// Any long-lived GPU-internal descriptor (host pidfd or cached surface RAM fd).
+bool is_internal_fd(int fd);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();
@@ -63,6 +65,11 @@ void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
+
+// Async-signal-safe SIGSEGV hook for write-protected Shared pool texture pages.
+bool handle_pool_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
+// Restores writability on any write-protected Shared pool pages overlapping [addr, addr + len).
+bool prepare_write(uint64_t addr, uint64_t len);
 
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,

@@ -35,6 +35,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "gpu.h"
 #include "ipc.h"
 #include "home_cores.h"
 #include "isa_compat.h"
@@ -45,6 +46,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "pthread_cancel.h"
 #include "shm.h"
 #include "sigwait.h"
 #include "sigpending.h"
@@ -70,8 +72,8 @@ thread_local ThreadHost* g_tls_th = nullptr;
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal)
-// are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal/
+// kCancelSignal) are excluded.
 static constexpr int kDeliverableDarwinSigs[] = {
     1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
     14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
@@ -89,7 +91,7 @@ static bool is_deliverable_darwin_sig(int dsig) {
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
-      lsig == kTerminateSignal)
+      lsig == kTerminateSignal || lsig == kCancelSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -122,6 +124,7 @@ static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kCancelSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -159,6 +162,7 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kCancelSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -721,15 +725,23 @@ void wait_task_hold() {
   }
 }
 
+int thread_resume_locked(ThreadHost* th);
+
 namespace {
 
-// Waits for a peer thread whose `suspend_count` was just incremented from 0 to 1 to reach
+// Waits for a peer thread whose `suspend_count` was just incremented to reach
 // a stopped state (`stopped != 0` or `call_state == 2`), revalidating `(th, tid)` under
 // RetiredHold on each iteration so retirement or block reuse cannot touch another thread.
 // When `fail_if_gone` is true, returns 4 (KERN_INVALID_ARGUMENT) if the thread exits mid-wait.
-int wait_thread_suspended(ThreadHost* th, int32_t tid, bool fail_if_gone) {
+// `first`: the caller raised the count from 0. It sends the signal every 2 ms, and every 20 ms
+// once 100 ms are over; the others only every 100 ms, should the first give up: a thread caught
+// in ikernel's own code goes on between two signals, and on few CPUs it would not if every
+// waiting caller sent as many.
+// XNU waits as long as it takes. A page fault can take seconds when memory is short, so this
+// gives up only after 10 s, or when the caller itself is to end (exec waits 4 s for it).
+int wait_thread_suspended(ThreadHost* th, int32_t tid, bool first, bool fail_if_gone) {
   auto gone = [&] { return !live_has(th) || th->host_tid != tid; };
-  for (int tries = 0; tries < 500; ++tries) {
+  for (int tries = 0; tries < 5000 && !thread_ending(); ++tries) {
     {
       RetiredHold h;
       if (gone()) return fail_if_gone ? 4 : 0;
@@ -738,7 +750,8 @@ int wait_thread_suspended(ThreadHost* th, int32_t tid, bool fail_if_gone) {
       if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
           in == 2)
         return 0;
-      if (syscall(SYS_tgkill, getpid(), tid, kSuspendSignal) != 0 && errno == ESRCH)
+      const bool send = first ? tries < 50 || tries % 10 == 0 : tries % 50 == 49;
+      if (send && syscall(SYS_tgkill, getpid(), tid, kSuspendSignal) != 0 && errno == ESRCH)
         return fail_if_gone ? 4 : 0;
     }
     struct timespec ts = {0, 2 * 1000 * 1000};
@@ -747,10 +760,9 @@ int wait_thread_suspended(ThreadHost* th, int32_t tid, bool fail_if_gone) {
   {
     RetiredHold h;
     if (gone()) return fail_if_gone ? 4 : 0;
-    __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    thread_resume_locked(th);  // not below 0, should someone else have resumed the thread
   }
-  logf("ikernel: thread_suspend: thread %d did not stop in a second", tid);
+  logf("ikernel: thread_suspend: thread %d did not stop", tid);
   return 5;  // KERN_FAILURE
 }
 
@@ -759,6 +771,7 @@ int wait_thread_suspended(ThreadHost* th, int32_t tid, bool fail_if_gone) {
 int thread_suspend_port(uint32_t port) {
   ThreadHost* th = nullptr;
   int32_t tid = 0;
+  bool first = false;
   {
     RetiredHold h;
     th = live_find_locked(port);
@@ -769,7 +782,9 @@ int thread_suspend_port(uint32_t port) {
         __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
         return 0;
       }
-      if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
+      // Suspended already or not, it may still be on its way to a stop: XNU's thread_suspend
+      // returns once the thread stands (thread_wait), for every caller.
+      first = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) <= 0;
       tid = th->host_tid;
     }
   }
@@ -777,7 +792,7 @@ int thread_suspend_port(uint32_t port) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  return wait_thread_suspended(th, tid, /*fail_if_gone=*/false);
+  return wait_thread_suspended(th, tid, first, /*fail_if_gone=*/false);
 }
 
 int thread_terminate_port(uint32_t port) {
@@ -899,6 +914,55 @@ int thread_resume_port(uint32_t port) {
   return thread_resume_locked(th);
 }
 
+static void wait_cancel_wake(uint32_t* cancel_flags, uint32_t expected) {
+  const int saved = errno;
+  syscall(SYS_futex, cancel_flags, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+  errno = saved;
+}
+
+static void notify_cancel_wake(uint32_t* cancel_flags) {
+  const int saved = errno;
+  syscall(SYS_futex, cancel_flags, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  errno = saved;
+}
+
+static void drain_cancel_signal() {
+  const int saved = errno;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, kCancelSignal);
+  const timespec zero{0, 0};
+  for (;;) {
+    const int r = sigtimedwait(&set, nullptr, &zero);
+    if (r == kCancelSignal) continue;
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  errno = saved;
+}
+
+bool thread_markcancel_port(uint32_t port) {
+  return thread_with_port(
+      port,
+      [](ThreadHost* th, void*) {
+        if (!pthread_cancel::mark_cancel(&th->cancel_flags)) return;
+        struct WakeDone {
+          uint32_t* flags;
+          ~WakeDone() { pthread_cancel::finish_cancel_wake(flags); }
+        } wake_done{&th->cancel_flags};
+        // Pair seq_cst load of location_wait with the waiter's seq_cst store before checking
+        // cancel_flags so no futex wait can miss the cancellation wake.
+        if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_SEQ_CST)) {
+          word->fetch_add(1, std::memory_order_release);
+          syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        }
+        if (th != g_tls_th && th->host_tid > 0) {
+          syscall(SYS_tgkill, getpid(), th->host_tid, kCancelSignal);
+        }
+      },
+      nullptr);
+}
+
 // Suppress repeated unsupported/short-buffer thread_get_state diagnostics for the
 // same (flavor, count) pair so polling callers cannot flood ikernel.log (#3870).
 // Lock-free so a fork never catches a lock held; cleared in guest_signals_on_fork()
@@ -929,13 +993,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   // ARM_DEBUG_STATE64_COUNT (bvr, bcr, wvr, wcr: 16 u64 each, then mdscr_el1: u64)
   constexpr uint32_t kDebugWords = 130;
   const uint32_t head = flavor == 1 ? 2 : 0;
+  // A thread resumed and suspended again at once clears `stopped` for a moment before it stands
+  // for the new suspend (park): it has no frame to read then, and is waited for once more.
+  constexpr int kNoFrame = -1;
 
   auto copy_state = [&](ThreadHost* th, bool is_self, uint32_t* written) -> int {
     ucontext_t* uc = is_self
                          ? th->in_call
                          : (load(&th->stopped) ? th->stopped_uc
                                                : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE));
-    if (!uc) return 5;
+    if (!uc) return is_self ? 5 : kNoFrame;
     auto& m = uc->uc_mcontext;
     if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
       fpsimd_context* fp = find_fpsimd(m);
@@ -978,6 +1045,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   uint32_t bad_count = 0;
   ThreadHost* target_th = nullptr;
   int32_t target_tid = 0;
+  bool first = false;
   {
     RetiredHold h;
     ThreadHost* th = live_find_locked(port);
@@ -999,22 +1067,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       memset(out, 0, kDebugWords * sizeof(uint32_t));
       *count = kDebugWords;
       return 0;
-    } else if (th == g_tls_th || load(&th->suspend_count) > 0) {
+    } else if (th == g_tls_th) {
       uint32_t written = 0;
-      int rc = copy_state(th, th == g_tls_th, &written);
+      int rc = copy_state(th, true, &written);
       if (rc == 0) *count = written;
       return rc;
     } else {
       // Acquire the temporary suspend on this exact (ThreadHost*, host_tid) during the first
       // locked lookup so a concurrent port rebind can never substitute another thread.
-      const int32_t prev = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-      if (prev > 0) {
-        uint32_t written = 0;
-        int rc = copy_state(th, false, &written);
-        thread_resume_locked(th);
-        if (rc == 0) *count = written;
-        return rc;
-      }
+      // A thread someone else is suspending may not stand yet, so it is waited for too.
+      first = __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) <= 0;
       target_th = th;
       target_tid = th->host_tid;
     }
@@ -1027,19 +1089,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 
   // Wait for the exact target thread outside RetiredHold, then snapshot its register frame
   // and release our temporary suspend under RetiredHold.
-  int sr = wait_thread_suspended(target_th, target_tid, /*fail_if_gone=*/true);
-  if (sr != 0) return sr == 4 ? 4 : 5;
   uint32_t written = 0;
-  int rc = 0;
-  {
+  int rc;
+  do {
+    int sr = wait_thread_suspended(target_th, target_tid, first, /*fail_if_gone=*/true);
+    if (sr != 0) return sr == 4 ? 4 : 5;
     RetiredHold h;
-    if (!live_has(target_th) || target_th->host_tid != target_tid) {
-      rc = 4;
-    } else {
-      rc = copy_state(target_th, false, &written);
-      thread_resume_locked(target_th);
-    }
-  }
+    if (!live_has(target_th) || target_th->host_tid != target_tid) return 4;
+    rc = copy_state(target_th, false, &written);
+    if (rc != kNoFrame) thread_resume_locked(target_th);
+  } while (rc == kNoFrame);
   if (rc != 0) return rc;
   *count = written;
   return 0;
@@ -1355,6 +1414,7 @@ ThreadHost* thread_prepare() {
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   th->startup_lock = 0;
   th->unstarted = 0;
+  th->cancel_flags = pthread_cancel::kInitialFlags;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1952,6 +2012,26 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     dump_guest_threads(si, uc);
     return;
   }
+  if (sig == kCancelSignal) {
+    // __pthread_markcancel wake: installed without SA_RESTART so a blocking host wait returns
+    // EINTR; also bump t_signals, wake location_wait, and redirect any thread caught inside
+    // entry.S's cancelable syscall pre-svc window directly to -EINTR.
+    shm::t_signals.fetch_add(1, std::memory_order_relaxed);
+    if (ThreadHost* th = current_thread()) {
+      if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
+        const int saved = errno;
+        word->fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        errno = saved;
+      }
+      if (pc >= reinterpret_cast<uint64_t>(idroid_cancel_syscall_lo) &&
+          pc < reinterpret_cast<uint64_t>(idroid_cancel_syscall_hi) &&
+          pthread_cancel::should_cancel_active(&th->cancel_flags)) {
+        uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_cancel_syscall_eintr);
+      }
+    }
+    return;
+  }
   if (sig == kSuspendSignal || sig == kTerminateSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
@@ -2028,7 +2108,8 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
     // A write into a write-protected CoW snapshot range: restore writability and retry.
     const bool handled = vm::write_held(faddr) || memobj::on_remote_fault(faddr) ||
-                         memobj::handle_write_fault(sig, si->si_code, pc, faddr);
+                         memobj::handle_write_fault(sig, si->si_code, pc, faddr) ||
+                         gpu::handle_pool_write_fault(sig, si->si_code, pc, faddr);
     errno = saved_errno;
     if (handled) return;
   }
@@ -2221,10 +2302,22 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
-  if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  // thread_suspend, thread_terminate and exec send these again every 2 ms until the thread
+  // stops, and real-time signals queue: a thread that waits for memory in a page fault, or gets
+  // no CPU, finds them all at once. Without SA_NODEFER they run one after another; nested,
+  // 53 frames fill the alternate stack and the next ones overwrite it.
+  struct sigaction one = sa;
+  one.sa_flags &= ~SA_NODEFER;
+  if (sigaction(kTerminateSignal, &one, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  one.sa_flags |= SA_RESTART;
+  if (sigaction(kSuspendSignal, &one, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
+  if (sigaction(kCancelSignal, &sa, nullptr) != 0) fatal("sigaction %d", kCancelSignal);
+  pthread_cancel::g_cancel_syscall = idroid_cancel_syscall;
+  pthread_cancel::g_wait_cancel_wake = wait_cancel_wake;
+  pthread_cancel::g_notify_cancel_wake = notify_cancel_wake;
+  pthread_cancel::g_drain_cancel_signal = drain_cancel_signal;
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
-  if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   dump_signal_mask(SIG_BLOCK);
 }
 
@@ -2361,6 +2454,7 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
   // right before the wait cannot be queued without waking the wait (lost wakeup).
   sigset_t all_deliv{}, saved_lmask{}, lmask{};
   sigemptyset(&all_deliv);
+  sigaddset(&all_deliv, kCancelSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
@@ -2370,8 +2464,8 @@ static int masked_wait(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
-    // thread_terminate: the thread ends as this returns.
-    if (th && load(&th->terminating)) {
+    // thread_terminate or active pthread cancellation: the thread leaves the wait with EINTR.
+    if (th && (load(&th->terminating) || pthread_cancel::should_cancel_active(&th->cancel_flags))) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
       errno = EINTR;
       return -1;
@@ -2416,12 +2510,56 @@ int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count,
   return masked_wait(th, dmask, fds, count, timeout);
 }
 
+bool guest_cancelable_sleep(ThreadHost* th, const struct timespec* ts) {
+  sigset_t cancel_set{}, saved{};
+  sigemptyset(&cancel_set);
+  sigaddset(&cancel_set, kCancelSignal);
+  pthread_sigmask(SIG_BLOCK, &cancel_set, &saved);
+  if (th && pthread_cancel::should_cancel_active(&th->cancel_flags)) {
+    pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    return true;
+  }
+  int r;
+  int err = 0;
+  {
+    threads::BlockingGuard bg;
+    r = ppoll(nullptr, 0, ts, &saved);
+    err = errno;
+  }
+  pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+  return r < 0 && err == EINTR;
+}
+
+int guest_cancelable_poll(ThreadHost* th, pollfd* fds, nfds_t count, int timeout) {
+  if (timeout == 0 || !th) return poll(fds, count, timeout);
+  sigset_t cancel_set{}, saved{};
+  sigemptyset(&cancel_set);
+  sigaddset(&cancel_set, kCancelSignal);
+  pthread_sigmask(SIG_BLOCK, &cancel_set, &saved);
+  if (pthread_cancel::should_cancel_active(&th->cancel_flags)) {
+    pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+    errno = EINTR;
+    return -1;
+  }
+  timespec ts{timeout / 1000, (timeout % 1000) * 1000000L};
+  int r;
+  int err = 0;
+  {
+    threads::BlockingGuard bg;
+    r = ppoll(fds, count, timeout < 0 ? nullptr : &ts, &saved);
+    err = errno;
+  }
+  pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+  if (r < 0) errno = err;
+  return r;
+}
+
 // __sigwait(set, sig) and __sigwait_nocancel: the thread takes a pending signal of the set,
 // or sleeps until one comes, and is told its number. The rules and the wait itself are
 // kernel/sigwait.h's; here is what they need of ikernel. A Darwin errno, or 0.
-// (__sigwait first tests for a pthread cancellation, which ikernel does not keep: the two
-// are the same call for now.)
-int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
+// (__sigwait checks pthread cancellation at syscall entry in trap.cpp and leaves the wait
+// with EINTR when marked canceled while waiting.)
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr, bool cancelable) {
   // XNU's order: no set at all is EINVAL, one that cannot be read EFAULT, and one that is
   // empty once SIGKILL and SIGSTOP are out of it EINVAL again.
   if (!set_addr) return d::EINVAL_;
@@ -2449,11 +2587,14 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
           handler == 0 && lsig > 0 && sigaction(lsig, nullptr, &cur) == 0 && cur.sa_handler == SIG_IGN;
       return sigwait::ignores(dsig, handler, host_ignores);
     }
-    // thread_terminate: the thread ends as the call returns (its signal is sent until it
-    // does, so one that comes between this look and the sleep is not the last). A signal of
-    // ikernel's own for anything else (a suspension, a dump) only has the wait look again:
-    // libc's sigwait() answers 0 for EINTR, so the guest must not see one without cause.
-    bool interrupted() const { return th && load(&th->terminating) != 0; }
+    // thread_terminate or active pthread cancellation: leave the wait with EINTR.
+    // A signal of ikernel's own for anything else (a suspension, a dump) only has the wait
+    // look again: libc's sigwait() answers 0 for EINTR, so the guest must not see one without
+    // cause.
+    bool interrupted() const {
+      return th && (load(&th->terminating) != 0 ||
+                    pthread_cancel::should_cancel_active(&th->cancel_flags));
+    }
     // A SIGCHLD taken here never reaches ikernel's handler, which is what asks for the
     // children of a process that does not wait for them to be collected.
     void dequeued(int dsig) const {
@@ -2470,6 +2611,7 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
   // has a guest signal open.
   sigset_t all_deliv, saved_lmask;
   sigemptyset(&all_deliv);
+  if (cancelable) sigaddset(&all_deliv, kCancelSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
@@ -2478,7 +2620,8 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
   int dsig;
   {
     threads::BlockingGuard bg;
-    dsig = sigwait::take(set, th ? &th->pending_sigs : nullptr, &g_pending_guest_sigs, env);
+    dsig = sigwait::take(set, th ? &th->pending_sigs : nullptr, &g_pending_guest_sigs, env,
+                         cancelable ? kCancelSignal : 0);
   }
   // What came meanwhile and is open in the thread's own mask is delivered from here on:
   // to ikernel's handler now, and to the guest's as the call returns.
@@ -2642,6 +2785,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->location_wait = nullptr;
     th->startup_lock = 0;
     th->unstarted = 0;
+    th->cancel_flags = pthread_cancel::kInitialFlags;
   }
 }
 
@@ -2679,6 +2823,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->location_wait = nullptr;
     th->startup_lock = 0;
     th->unstarted = 0;
+    th->cancel_flags = pthread_cancel::kInitialFlags;
   }
 }
 

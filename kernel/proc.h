@@ -99,6 +99,13 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type,
                     uint16_t* jetsam_flags = nullptr, int32_t* jetsam_priority = nullptr);
 
+// Copy and validate a guest _posix_spawn_posix_cred_info block (XNU bsd/sys/spawn_internal.h).
+// A zero size or null pointer leaves *present false and returns 0. Otherwise returns ERANGE
+// for a size mismatch, EPERM when !privileged, EFAULT on copy_in failure, or EINVAL when
+// POSIX_SPAWN_POSIX_CRED_GROUPS names more than 16 groups.
+int read_spawn_posix_cred(uint64_t addr, uint64_t size, bool privileged,
+                          idroid::cred::SpawnPosixCred* out, bool* present);
+
 // Resolves the executable path for posix_spawn, copying and validating guest
 // _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
 // When `actions_out` is non-null, writes the validated action snapshot into it so the
@@ -118,7 +125,7 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 // Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
-// so the safe-mode fallback notice can report which tweak to remove in Sileo.
+// so the safe-mode fallback notice can report which tweak to remove.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
 // Safe to check while holding a shared lock. Never park a thread with a lock held.
@@ -602,6 +609,9 @@ Cred& cred();
 // lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
 // groups_seq around the change, so group_list reads one or the other. 0 or an errno.
 int set_groups(const uint32_t* gids, uint32_t n);
+// Apply validated _posix_spawn_posix_cred_info overrides (gid, groups, uid) to `cr`.
+// Caller holds the process table lock (or operates on an unpublished child credential).
+void adopt_posix_cred(Cred& cr, const idroid::cred::SpawnPosixCred& info);
 // Decide and commit under the process lock; result is the selected credential after commit.
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
@@ -620,7 +630,7 @@ extern int g_nguest_env;
 // Optional comma-separated executable names for cluster affinity.
 extern const char* g_p_core_programs;
 extern const char* g_e_core_programs;
-extern bool g_sileo_enabled;  // read-only boot decision for the installer
+extern bool g_packages_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
@@ -674,6 +684,14 @@ void issue_container(int32_t pid, const char* path);
 bool consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// The guest process with this host PID, read under one hold of the process table's lock (the
+// LOCAL_PEER* socket options). False: it is no guest process, or one that has been reaped.
+struct PeerIdentity {
+  int32_t pid;
+  Cred cred;
+  bool exited;  // ended, and not reaped yet
+};
+bool peer_identity_of_host_pid(int32_t host_pid, PeerIdentity* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
