@@ -6,17 +6,21 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/socket.h>
+#include <unistd.h>
 #include "../../kernel/network_route.h"
 #include "../../kernel/wifi.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
 namespace idroid::wifi {
 CarPlayLink active;
+bool g_enabled = false;
+bool g_associated = false;
+bool g_control_plane = false;
 CarPlayLink carplay_link() { return active; }
-bool enabled() { return false; }
+bool enabled() { return g_enabled; }
 bool powered() { return false; }
-bool associated() { return false; }
-bool control_plane() { return false; }
+bool associated() { return g_associated; }
+bool control_plane() { return g_control_plane; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
 namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
@@ -29,6 +33,7 @@ bool net_loopback(const sockaddr_storage&) { return false; }
 bool copy_in(void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<void*>(src), n); return true; }
 bool copy_out(uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; }
 Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
+bool net_ioctl(int, uint32_t, uint64_t, Sys*);
 }
 int main() {
   using namespace idroid::trap;
@@ -75,5 +80,42 @@ int main() {
     active.mdns_responder = false;
   }
   active = {};
+  // SIOCGIFMEDIA: do not report IFM_IEEE80211 on cellular when CarPlay and Wi-Fi are idle.
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return 10;
+  auto media_of = [&] {
+    unsigned char req[48] = {};
+    memcpy(req, "en0", 3);
+    int32_t count = 0;
+    uint64_t list = 0;
+    memcpy(req + 32, &count, sizeof count);
+    memcpy(req + 36, &list, sizeof list);
+    Sys out{};
+    if (!net_ioctl(fd, 0xc02c6938u, reinterpret_cast<uint64_t>(req), &out) || out.err) return -1;
+    int32_t res[5] = {};
+    memcpy(res, req + 16, sizeof res);
+    return res[0];
+  };
+  fixture.addr = htonl(0x0a000002);
+  fixture.flags = 0x086d;  // cellular (functional_type() == 5)
+  idroid::wifi::g_enabled = true;
+  idroid::wifi::g_control_plane = true;
+  idroid::wifi::g_associated = false;
+  active = {};
+  if (media_of() != 0x20) { close(fd); return 11; }
+  idroid::wifi::g_associated = true;
+  if (media_of() != 0x80) { close(fd); return 12; }
+  idroid::wifi::g_associated = false;
+  active = {htonl(0xc0a80132), htonl(0xffffff00), htonl(0xc0a80116), 1};
+  if (media_of() != 0x80) { close(fd); return 13; }
+  active = {};
+  fixture.flags = 0x0807;  // Wi-Fi (functional_type() == 3)
+  idroid::wifi::g_control_plane = false;
+  if (media_of() != 0x80) { close(fd); return 14; }
+  idroid::wifi::g_enabled = false;
+  idroid::wifi::g_associated = false;
+  idroid::wifi::g_control_plane = false;
+  active = {};
+  close(fd);
   puts("route interface replay: default and scoped addresses ok");
 }

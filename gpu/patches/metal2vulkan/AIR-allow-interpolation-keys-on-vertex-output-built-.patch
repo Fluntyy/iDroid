@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Mon, 28 Dec 2026 01:35:34 +0700
+Subject: [PATCH] AIR: allow interpolation keys on vertex output built-ins
+
+AIR up to 2.1 and AppleMetalGLRenderer (e.g. TibiaME's OpenGL ES vertex
+shaders) can attach interpolation qualifier keys such as air.perspective
+to vertex/post-tessellation built-in outputs (position, point size, clip
+distance, render target array index, viewport array index), not only
+Key::VertexOutput.
+
+A vertex stage neither interpolates nor observes these qualifiers, which
+are read in full on ParamRole::FragmentInput. Accept INTERPOLATION on
+those vertex output built-in roles, matching Key::VertexOutput, while
+leaving fragment output roles unchanged.
+
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-air/src/abi/args.rs | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 11ca3d9..2cfeb05 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -1147,12 +1147,16 @@ impl<'m> Cx<'m, '_> {
+         let a = &n.attrs;
+         let site = &n.site;
+         let simple = |meter: &mut Meter, role: OutputRole| -> Result<OutputRole, Error> {
+-            a.allow(meter, site, &[&[Key::Shared]])?;
++            a.allow(meter, site, &[&[Key::Shared], INTERPOLATION])?;
+             Ok(role)
+         };
+         Ok(match n.role {
+             Key::Position => {
+-                a.allow(self.meter, site, &[&[Key::Invariant, Key::Shared]])?;
++                a.allow(
++                    self.meter,
++                    site,
++                    &[&[Key::Invariant, Key::Shared], INTERPOLATION],
++                )?;
+                 OutputRole::Position {
+                     invariant: a.invariant,
+                 }
+@@ -1177,7 +1181,7 @@ impl<'m> Cx<'m, '_> {
+                 a.allow(
+                     self.meter,
+                     site,
+-                    &[&[Key::Shared, Key::ClipDistanceArraySize]],
++                    &[&[Key::Shared, Key::ClipDistanceArraySize], INTERPOLATION],
+                 )?;
+                 OutputRole::ClipDistance {
+                     array_size: a.clip_array_size,
+-- 
+2.52.0.windows.1
+

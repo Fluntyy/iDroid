@@ -645,7 +645,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       }
       const auto route = network_route();
       const auto link = wifi::carplay_link();
-      const int32_t media = (link || wifi::control_plane()) ? 0x80 : route.media(wifi::enabled());
+      // Only override cellular's Ethernet medium with 802.11 when CarPlay or Wi-Fi
+      // is actually associated; reporting IFM_IEEE80211 to wifid/configd while en0
+      // carries cellular data with Wi-Fi idle causes wifid to attach en0 as an
+      // unassociated AirPort interface and demote en0 via IPMonitorControl, removing
+      // State:/Network/Global/DNS and breaking libc getaddrinfo() across iOS.
+      const int32_t media =
+          (link || (wifi::control_plane() && wifi::associated())) ? 0x80 : route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
