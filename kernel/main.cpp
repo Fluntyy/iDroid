@@ -252,7 +252,6 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
-    else if (!strcmp(argv[i], "--background-entry-sweep")) background_sweep = true;
     else if (!strcmp(argv[i], "--bundle-read-index")) index_bundle_reads = true;
     else if (!strcmp(argv[i], "--rcv-spin") && i + 1 < argc) {
       const int us = atoi(argv[++i]);
