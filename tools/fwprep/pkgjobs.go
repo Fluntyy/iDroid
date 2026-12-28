@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/blacktop/go-plist"
@@ -103,10 +104,9 @@ func machServices(job map[string]any) map[string]any {
 // Executables, by name. Those names are listed here before the boot, one a line, for
 // ikernel (proc.cpp, load_tweak_daemons): it has no reader of property lists, and loads the
 // injector into no daemon that no tweak asks for.
-const tweakDaemonsPath = "System/Library/Caches/idroid/tweak-daemons"
-
 // As many as ikernel keeps, of names as long as it keeps.
 const (
+	packageJobMaxSize   = 1 << 20
 	tweakDaemonsMax     = 64
 	tweakDaemonNameSize = 48
 )
