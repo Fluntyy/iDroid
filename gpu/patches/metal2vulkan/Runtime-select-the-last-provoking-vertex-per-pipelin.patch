@@ -24,7 +24,6 @@ Signed-off-by: Lancy <i@lancy.me>
  9 files changed, 168 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910e9ac8746 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -10159,6 +10159,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -52,7 +51,6 @@ index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910
  
  Where the device lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage`,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..4051973a9f9f1bac950785995f2ac05b03e7b41c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1069,6 +1069,7 @@ impl Device {
@@ -74,7 +72,6 @@ index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..4051973a9f9f1bac950785995f2ac05b
              features = features.push_next(&mut border_swizzle);
          }
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 8b608a39c88e46cc23401591eabdac7c0467d8a2..3ff7d2e950eb49b01a9538f887ba325cfc03e3be 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -420,6 +420,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
@@ -225,7 +222,6 @@ index 8b608a39c88e46cc23401591eabdac7c0467d8a2..3ff7d2e950eb49b01a9538f887ba325c
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 310dfff12d194ee20dc9c0580a989c56ee83794a..19e2340fb55fbb36b0d71b8f0c67f729772ce8a3 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -17,7 +17,7 @@
@@ -286,7 +282,6 @@ index 310dfff12d194ee20dc9c0580a989c56ee83794a..19e2340fb55fbb36b0d71b8f0c67f729
          // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
          // Vulkan's Bresenham mode does not take
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..ccc2bca66cbc575badb5147d28c823acbb538d69 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -3838,6 +3838,26 @@ impl RenderCommandEncoder {
@@ -317,7 +312,6 @@ index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..ccc2bca66cbc575badb5147d28c823ac
      /// each triangle's edges drawn as lines 1 pixel wide by Bresenham's rule, as the encoder's
      /// lines are ([`LINE_NOTE`](Self::LINE_NOTE)), through a `VkPipeline` of the draw's class made
 diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
-index b7b9f96c14faed317c92fbaa76606c19a83b363d..4a9f95c9b3d3161758f8564a935bf09d19ea1915 100644
 --- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
 @@ -99,6 +99,7 @@ fn every_feature_creation_enables_reaches_the_translator() {
@@ -337,7 +331,6 @@ index b7b9f96c14faed317c92fbaa76606c19a83b363d..4a9f95c9b3d3161758f8564a935bf09d
          .tile_image
          .shader_tile_image_coherent_read_accelerated = vk::TRUE;
 diff --git a/crates/metal2vulkan-runtime/src/tests/flat_center.rs b/crates/metal2vulkan-runtime/src/tests/flat_center.rs
-index 8ced949f3bb3595982fbb9e0b4448cf2634d76f1..53965dc34e6de0abaea3d9a050be13c8652c84a0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/flat_center.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/flat_center.rs
 @@ -6,7 +6,8 @@
@@ -405,7 +398,6 @@ index 8ced949f3bb3595982fbb9e0b4448cf2634d76f1..53965dc34e6de0abaea3d9a050be13c8
                          "{case}: {wrong} texels, first {first:x?}, want {want:x?}"
                      ));
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 192218778fc22c54759a0e4021a2cc06d8a85e45..922eea52095bcdd07b2ddeaa8dd8245fa51b7146 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -156,6 +156,7 @@ pub(super) fn at_the_floor() -> Queried {
@@ -498,15 +490,14 @@ index 192218778fc22c54759a0e4021a2cc06d8a85e45..922eea52095bcdd07b2ddeaa8dd8245f
              features = features.push_next(&mut border_swizzle);
          }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0043d530c4c9cce444d78f2e888492f77833940a..508f2f3a3d68cd3b18ab2af3106f7ebc58419999 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2718;
-+pub const RUNTIME_VERSION: u32 = 2719;
+-pub const RUNTIME_VERSION: u32 = 2719;
++pub const RUNTIME_VERSION: u32 = 2720;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
