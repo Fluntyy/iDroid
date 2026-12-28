@@ -356,7 +356,8 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
           uint32_t nfiles = visible_fd_count(pid, caller);
           memcpy(b + 96, &nfiles, 4);
         }
-        uint32_t pgid = static_cast<uint32_t>(self);
+        int32_t target_pgid = proc::pgid_of(self);
+        uint32_t pgid = static_cast<uint32_t>(target_pgid > 0 ? target_pgid : self);
         memcpy(b + 100, &pgid, 4);
         // pbi_start_tvsec and pbi_start_tvusec: when the process started.
         int64_t sec;

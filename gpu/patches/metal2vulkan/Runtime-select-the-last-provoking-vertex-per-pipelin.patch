@@ -7,7 +7,7 @@ GL encoders can change the flat shading convention between draws.
 Enable VK_EXT_provoking_vertex only when both last-vertex selection
 and per-pipeline mode are supported. Keep the mode in the raster
 key, including pre-rasterization libraries, and test first/last/first
-in a single pass. Bump RUNTIME_VERSION to 2718 for the new draw state.
+in a single pass. Bump RUNTIME_VERSION to 2719 for the new draw state.
 
 Upstream-Status: Pending
 Signed-off-by: Lancy <i@lancy.me>
@@ -52,10 +52,10 @@ index 87bda7da2f0eed9528a864a737990e26849c8345..deeee6e57ca87c7ad9bf68eaec285910
  
  Where the device lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage`,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..f353dc14144562b1f4b186a43602661a3b88e5b9 100644
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..4051973a9f9f1bac950785995f2ac05b03e7b41c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1059,6 +1059,7 @@ impl Device {
+@@ -1069,6 +1069,7 @@ impl Device {
              mut local_read,
              mut divisor,
              mut raster_order,
@@ -63,7 +63,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..f353dc14144562b1f4b186a43602661a
              mut border_swizzle,
              mut linear_attachment,
              mut fault,
-@@ -1139,6 +1140,9 @@ impl Device {
+@@ -1149,6 +1150,9 @@ impl Device {
          {
              features = features.push_next(&mut divisor);
          }
@@ -225,7 +225,7 @@ index 8b608a39c88e46cc23401591eabdac7c0467d8a2..3ff7d2e950eb49b01a9538f887ba325c
              .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
              .chain(
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f620f7a5d 100644
+index 310dfff12d194ee20dc9c0580a989c56ee83794a..19e2340fb55fbb36b0d71b8f0c67f729772ce8a3 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -17,7 +17,7 @@
@@ -237,7 +237,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f
  //! sets on the encoder that Vulkan 1.3 makes dynamic without a feature is dynamic state: the
  //! viewports and scissors with their count, cull mode, front face, the primitive topology within
  //! its class and primitive restart, the depth test, write and compare, the stencil test,
-@@ -974,7 +974,7 @@ fn within(stated: u32, (invocations, width): (u32, u32), multiple: u32) -> Optio
+@@ -977,7 +977,7 @@ fn within(stated: u32, (invocations, width): (u32, u32), multiple: u32) -> Optio
  }
  
  /// What the render encoder sets that a `VkPipeline` bakes: `setDepthClipMode:` and
@@ -246,7 +246,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f
  /// `VK_EXT_extended_dynamic_state3` makes dynamic, and the floor does not require it, and whether
  /// its pass sets sample positions, which only a pipeline made with `sampleLocationsEnable` takes.
  /// The default is Metal's, `Clip` and `Fill`, at the default positions.
-@@ -984,6 +984,8 @@ pub(crate) struct Raster {
+@@ -987,6 +987,8 @@ pub(crate) struct Raster {
      pub(crate) clamp: bool,
      /// `MTLTriangleFillModeLines`: `polygonMode` `LINE`.
      pub(crate) lines: bool,
@@ -255,7 +255,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f
      /// The pass rasterizes at positions of its own (`crate::positions`): the pipeline chains
      /// `VkPipelineSampleLocationsStateCreateInfoEXT` with `sampleLocationsEnable`, the locations
      /// its dynamic state (`VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT`), which the encoder records
-@@ -1004,8 +1006,7 @@ struct Cells {
+@@ -1007,8 +1009,7 @@ struct Cells {
      /// The cells of the other `VkPipeline`s, each by its class's list topology and its raster
      /// state, each made by the first draw that takes it: the line and the point class's at the
      /// default raster state where the descriptor names neither, and those under other raster
@@ -265,7 +265,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f
      /// ([`Cells::later_cell`]).
      later: Mutex<Vec<(vk::PrimitiveTopology, Raster, Arc<Main>)>>,
  }
-@@ -3599,6 +3600,7 @@ impl RenderCompiled {
+@@ -3649,6 +3650,7 @@ impl RenderCompiled {
          let raster = Raster {
              clamp: raster.clamp,
              lines: raster.lines && polygons,
@@ -273,7 +273,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..34ad143d9ca6bc17a257223f2cd5ba7f
              positions: raster.positions,
          };
          // A pass with no input attachments cannot run a shader reading the alpha plane
-@@ -4117,6 +4119,11 @@ impl RenderCompiled {
+@@ -4204,6 +4206,11 @@ impl RenderCompiled {
              .polygon_mode(polygon_mode)
              .rasterizer_discard_enable(fixed.discard)
              .line_width(1.0);
@@ -498,15 +498,15 @@ index 192218778fc22c54759a0e4021a2cc06d8a85e45..922eea52095bcdd07b2ddeaa8dd8245f
              features = features.push_next(&mut border_swizzle);
          }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+index 0043d530c4c9cce444d78f2e888492f77833940a..508f2f3a3d68cd3b18ab2af3106f7ebc58419999 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2717;
-+pub const RUNTIME_VERSION: u32 = 2718;
+-pub const RUNTIME_VERSION: u32 = 2718;
++pub const RUNTIME_VERSION: u32 = 2719;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

@@ -1,10 +1,10 @@
-# Builds the forked iDroid APK on top of upstream tiann/iDroid beta release binaries:
-# - ikernel, fwprep (DSC migration + iPhone 18 Pro Max profile), libidroidpanel.so, and Java
-#   app compile on ubuntu-24.04.
+# Builds the forked iDroid APK on top of upstream tiann/iDroid v0.13.0-92 (4849c2e9) beta binaries:
+# - ikernel, fwprep (DSC migration + iPhone 18 Pro Max profile + selective tweak-daemons),
+#   libidroidpanel.so, and Java app compile on ubuntu-24.04.
 # - Patched libreims_vgpu.so (cached by gpu/sources.lock + gpu/patches/**) and patched
 #   libgpuhost.so compile on ubuntu-24.04.
 # - Untouched driver libraries (Turnip + PanVK), Metal bundles, gamepad filter,
-#   camera/airplay/audio/location/dns/cellular/stopwatch/installd artifacts are staged from
+#   camera/airplay/audio/idroid-daemon/hooks-ios/hooks-tvos/stopwatch artifacts are staged from
 #   the official beta APK (sha256-verified).
 name: APK
 
@@ -25,7 +25,7 @@ permissions:
 env:
   NDK_VERSION: 29.0.14206865
   BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: 8078272ab3f66068a1e06c0e84e621e13f332866d3c3e5680f82d1ba7e44340c
+  BETA_APK_SHA256: 299ed7691ffd266f6161f4bb71bef2707a329185faa29ba2b1b947cd94024868
 
 jobs:
   build:
@@ -63,9 +63,9 @@ jobs:
         id: beta_apk
         with:
           path: build/upstream-beta
-          key: upstream-beta-apk-8078272ab3
+          key: upstream-beta-apk-299ed7691f
 
-      - name: Stage upstream beta guest bundles, drivers & daemons
+      - name: Stage upstream beta guest bundles, drivers, daemon & hooks
         run: |
           set -euo pipefail
           mkdir -p build/upstream-beta
@@ -78,13 +78,15 @@ jobs:
           rm -rf "$RUNNER_TEMP/beta" && mkdir -p "$RUNNER_TEMP/beta"
           unzip -q "$APK" -d "$RUNNER_TEMP/beta"
           U="$RUNNER_TEMP/beta"
+          echo "Upstream beta revision: $(cat "$U/assets/revision.txt" 2>/dev/null || echo unknown)"
 
           mkdir -p \
             build/gpu/host/bin build/gpu/host/lib build/gpu/driver \
             build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac \
             build/camera build/guest-airplay build/guest-audio build/guest-audio-mac build/guest-gamepad \
+            build/guest-daemon build/guest-hooks/ios build/guest-hooks/tvos \
             build/guest-installer/share build/guest-dns build/guest-location \
-            build/guest-cellular build/guest-stopwatch/native-clock-phone build/guest-stopwatch/native-clock-watch
+            build/guest-stopwatch/native-clock-phone build/guest-stopwatch/native-clock-watch
 
           for so in "$U/lib/arm64-v8a/"*.so; do
             base=$(basename "$so")
@@ -116,32 +118,52 @@ jobs:
           [ ! -d "$U/assets/gpu-watch/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-watch/reims-graphics.bundle" build/gpu/bundle-watch/
           [ ! -d "$U/assets/gpu-mac/reims-graphics.bundle" ] || cp -R "$U/assets/gpu-mac/reims-graphics.bundle" build/gpu/bundle-mac/
           cp "$U/assets/camera/ISP.mediacapture" build/camera/
-          [ ! -f "$U/assets/daemons/idroid-camera-zoom.dylib" ] || cp "$U/assets/daemons/idroid-camera-zoom.dylib" build/camera/
+          cp "$U/assets/daemons/idroid-camera-zoom.dylib" build/camera/
           cp "$U/assets/airplay/H264H7.videoencoder" build/guest-airplay/H264H7.videoencoder
           cp -R "$U/assets/audio/iDroidAudio.driver" build/guest-audio/
           [ ! -d "$U/assets/audio-mac/iDroidAudio.driver" ] || cp -R "$U/assets/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
           [ ! -d "$U/assets/gamepad/GamepadOutput.plugin" ] || cp -R "$U/assets/gamepad/GamepadOutput.plugin" build/guest-gamepad/
-          cp "$U/assets/daemons/idroid-installd" \
-             "$U/assets/daemons/idroid-map-snapshot.dylib" "$U/assets/daemons/idroid-sensors.dylib" \
+
+          # Unified daemon (#5385) + helper dylibs + hooks
+          cp "$U/assets/daemons/idroid-daemon" build/guest-daemon/idroid-daemon
+          [ ! -f "$U/assets/daemons-tv/idroid-daemon" ] || cp "$U/assets/daemons-tv/idroid-daemon" build/guest-daemon/idroid-daemon-tvos
+          for platform in ios tvos; do
+            if [ -f "$U/assets/hooks-$platform/launchdhook-idroid.dylib" ] && [ -f "$U/assets/hooks-$platform/SystemHook-idroid.dylib" ]; then
+              cp "$U/assets/hooks-$platform/launchdhook-idroid.dylib" \
+                 "$U/assets/hooks-$platform/SystemHook-idroid.dylib" \
+                 "build/guest-hooks/$platform/"
+            fi
+          done
+          cp "$U/assets/daemons/idroid-map-snapshot.dylib" \
+             "$U/assets/daemons/idroid-sensors.dylib" \
              build/guest-installer/
           [ ! -f "$U/assets/daemons/idroid-airdrop.dylib" ] || cp "$U/assets/daemons/idroid-airdrop.dylib" build/guest-installer/
           [ ! -f "$U/assets/daemons/idroid-status-bar.dylib" ] || cp "$U/assets/daemons/idroid-status-bar.dylib" build/guest-installer/
           [ ! -f "$U/assets/daemons-mac/idroid-mac-input" ] || cp "$U/assets/daemons-mac/idroid-mac-input" build/guest-installer/idroid-mac-input
-          cp "$U/assets/daemons/idroid-dns" build/guest-dns/idroid-dns
           [ ! -f "$U/assets/daemons-mac/idroid-dns" ] || cp "$U/assets/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
-          cp "$U/assets/daemons/idroid-location" build/guest-location/idroid-location
           [ ! -f "$U/assets/daemons-mac/idroid-location" ] || cp "$U/assets/daemons-mac/idroid-location" build/guest-location/idroid-location-mac
-          [ ! -f "$U/assets/cellular/idroid-cellular" ] || cp "$U/assets/cellular/idroid-cellular" build/guest-cellular/idroid-cellular
           [ ! -f "$U/assets/native-clock-phone/idroid-stopwatch.dylib" ] || cp "$U/assets/native-clock-phone/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-phone/idroid-stopwatch.dylib
           [ ! -f "$U/assets/native-clock-watch/idroid-stopwatch.dylib" ] || cp "$U/assets/native-clock-watch/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-watch/idroid-stopwatch.dylib
           [ ! -d "$U/assets/share/Payload" ] || cp -R "$U/assets/share/Payload" build/guest-installer/share/
+
+          # Fail fast if any critical guest asset changed path in the beta APK
+          for req in \
+            build/gpu/bundle/reims-graphics.bundle \
+            build/guest-daemon/idroid-daemon \
+            build/guest-hooks/ios/SystemHook-idroid.dylib \
+            build/guest-hooks/ios/launchdhook-idroid.dylib \
+            build/camera/idroid-camera-zoom.dylib \
+            build/camera/ISP.mediacapture \
+            build/guest-audio/iDroidAudio.driver/iDroidAudio; do
+            test -s "$req" -o -d "$req" || { echo "::error::Missing staged asset: $req"; exit 1; }
+          done
           rm -rf "$RUNNER_TEMP/beta"
 
       - uses: actions/cache/restore@v6
         id: gpu_dist
         with:
           path: build/gpu/dist
-          key: gpu-dist-v2-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+          key: gpu-dist-v3-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
       - uses: actions/cache@v6
         if: steps.gpu_dist.outputs.cache-hit != 'true'
@@ -149,11 +171,11 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-gpu-v2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          key: cargo-gpu-v3-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
           restore-keys: |
-            cargo-gpu-v2-
+            cargo-gpu-v3-
 
-      - name: Build patched libreims_vgpu.so (97075175 DMA_BUF/AHB + #5405 + #5283 + TibiaME log)
+      - name: Build patched libreims_vgpu.so (v0.13.0-92 + #5632 + #5634 + #5283 + TibiaME AIR)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         env:
           GPU_ALLOW_REBASED: "1"
@@ -170,9 +192,9 @@ jobs:
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         with:
           path: build/gpu/dist
-          key: gpu-dist-v2-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+          key: gpu-dist-v3-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
-      - name: Build patched gpu-host (97075175 shared-mem RPC/AHB/DMA_BUF + #5405)
+      - name: Build patched gpu-host (v0.13.0-92 + #5532 deferred pages)
         run: |
           set -euo pipefail
           scripts/build-gpu.sh host
@@ -198,7 +220,15 @@ jobs:
           scripts/build-apk.sh | tee build/apk.log
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
-          for req in lib/arm64-v8a/libidroid_vulkan.so lib/arm64-v8a/libvulkan_freedreno.so lib/arm64-v8a/libvulkan_panfrost.so assets/airplay/H264H7.videoencoder assets/daemons/idroid-camera-zoom.dylib assets/cellular/idroid-cellular; do
+          for req in \
+            lib/arm64-v8a/libidroid_vulkan.so \
+            lib/arm64-v8a/libvulkan_freedreno.so \
+            lib/arm64-v8a/libvulkan_panfrost.so \
+            assets/airplay/H264H7.videoencoder \
+            assets/daemons/idroid-daemon \
+            assets/daemons/idroid-camera-zoom.dylib \
+            assets/hooks-ios/launchdhook-idroid.dylib \
+            assets/hooks-ios/SystemHook-idroid.dylib; do
             grep -q "${req}\$" build/apk-contents.txt ||
               { echo "::error::APK has no $req"; exit 1; }
           done

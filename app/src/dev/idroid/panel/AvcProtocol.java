@@ -87,6 +87,7 @@ final class AvcProtocol {
         return allowed != 0 ? 0x80 | allowed : 0;
     }
 
+
     /** Clamps a requested encoder bitrate into a codec's advertised [min, max] range. */
     static int clampBitrate(int requested, int min, int max) {
         if (max <= 0 || min > max) return requested;

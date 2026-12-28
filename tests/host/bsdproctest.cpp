@@ -112,6 +112,7 @@ int ppid_of(int32_t pid) {
   if (pid == 200) return 100;
   return 0;
 }
+int32_t pgid_of(int32_t pid) { return pid; }
 int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;

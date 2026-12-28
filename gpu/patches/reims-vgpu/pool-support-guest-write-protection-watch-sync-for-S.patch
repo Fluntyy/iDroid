@@ -22,20 +22,20 @@ Add an optional RvgGraphicsPoolWatchSyncFn callback beside pool_add_fd:
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/reims-vgpu-c/include/reims_vgpu.h      |  14 ++
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  14 +
  crates/reims-vgpu-c/src/ffi/tests.rs          |   1 +
- crates/reims-vgpu-c/src/graphics.rs           |  46 ++++-
+ crates/reims-vgpu-c/src/graphics.rs           |  46 ++-
  crates/reims-vgpu-c/src/graphics/tests.rs     |   1 +
  crates/reims-vgpu-c/tests/c/harness.c         |   1 +
  crates/reims-vgpu-vulkan/src/rt_platform.rs   |   3 +-
- .../src/rt_platform/buffer.rs                 | 179 +++++++++++++++++-
+ .../src/rt_platform/buffer.rs                 | 284 +++++++++++++++++-
  .../src/rt_platform/command.rs                |   1 +
- .../src/rt_platform/texture.rs                |  14 ++
+ .../src/rt_platform/texture.rs                |  14 +
  crates/reims-vgpu/src/graphics.rs             |  10 +
  crates/reims-vgpu/src/lib.rs                  |   3 +-
  crates/reims-vgpu/src/pool.rs                 |  19 ++
- crates/reims-vgpu/src/pool/rt_blocks.rs       |  26 ++-
- 13 files changed, 313 insertions(+), 5 deletions(-)
+ crates/reims-vgpu/src/pool/rt_blocks.rs       |  26 +-
+ 13 files changed, 418 insertions(+), 5 deletions(-)
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
 index b6d7cb254e0b1e278dda164bcd8502b6de1051ec..6f71f89341ba94dcb8e83cba80efd99d9381f413 100644
@@ -205,10 +205,10 @@ index 6302dd74de47db1556ac6ce37f2dc7ed5040bf55..6e17bb2e52d172c16e7c73ea82d33e3b
  pub use command::RtCommandBuffer;
  pub use compute::RtComputeEncoder;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7f7f6e15e 100644
+index ce6efdb82bda03e10128da18fc9e7184b0738a86..5ff96dfd3734622d91208e1154cf782847586814 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -922,6 +922,61 @@ impl Drop for RtBuffer {
+@@ -922,6 +922,102 @@ impl Drop for RtBuffer {
  /// block that is one holds (`super::copied`, "Released"). A handle of the device's set: its clones
  /// are the same set (`RtDevice::known_blocks`). With them, the host's mappings of the device's
  /// dma-buf imports and the pages of its copies ([`HostMappings`]), known or not.
@@ -231,8 +231,49 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7
 +#[derive(Default)]
 +struct PoolWatch {
 +    active: std::sync::atomic::AtomicUsize,
++    /// Serializes dirty-bit consumption (`sync`) together with the corresponding
++    /// `rt::Block::host_writes_done` announcements so concurrent commits across contexts
++    /// cannot observe a cleared dirty bit before the write has been announced to rt.
++    sync_lock: Mutex<()>,
 +    sync: Mutex<Option<PoolWatchSyncFn>>,
 +    blocks: Mutex<BTreeMap<rt::BlockId, WatchedPoolBlock>>,
++}
++
++impl PoolWatch {
++    fn sync_with<F>(&self, mut announce: F)
++    where
++        F: FnMut(&rt::Block, u64, u64),
++    {
++        if self.active.load(Ordering::Acquire) == 0 {
++            return;
++        }
++        let _guard = self.sync_lock.lock();
++        if self.active.load(Ordering::Acquire) == 0 {
++            return;
++        }
++        let sync = self.sync.lock().clone();
++        let Some(sync) = sync else {
++            return;
++        };
++        let snapshots: Vec<(u64, rt::Block, Vec<u64>)> = {
++            let blocks = self.blocks.lock();
++            blocks
++                .values()
++                .filter(|entry| entry.active_textures > 0)
++                .map(|entry| (entry.gpa, entry.block.clone(), entry.watched_mask.clone()))
++                .collect()
++        };
++        let mut runs = Vec::new();
++        for (gpa, block, mask) in snapshots {
++            runs.clear();
++            sync(gpa, &mask, &mut runs);
++            for &(start, end) in &runs {
++                if start < end {
++                    announce(&block, start, end);
++                }
++            }
++        }
++    }
 +}
 +
 +/// Drop guard keeping a texture's watched 4 KiB page range registered in [`PoolWatch`].
@@ -270,7 +311,7 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7
  #[derive(Default, Clone)]
  pub struct KnownBlocks {
      /// The blocks known, by their GPU address.
-@@ -935,6 +990,8 @@ pub struct KnownBlocks {
+@@ -935,6 +1031,8 @@ pub struct KnownBlocks {
      /// The pages each live copy's import holds a copy of (the module's docs, "A copy at the
      /// refusal point"), the block's `contents` in place of rt's mapping of the copy.
      homes: HostMappings,
@@ -279,7 +320,7 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7
  }
  
  /// Interim, until rt takes the mapping of a dma-buf it imports, which it answers no `contents`
-@@ -1004,10 +1061,121 @@ impl KnownBlocks {
+@@ -1004,10 +1102,99 @@ impl KnownBlocks {
          drop(known);
          let copy = self.copies.lock().remove(&id);
          let import = self.imports.lock().remove(&id);
@@ -371,37 +412,15 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7
 +
 +    /// Announces dirty or unprotected watched Shared pool texture pages to rt before commit.
 +    pub(super) fn sync_pool_watches(&self) {
-+        if self.pool_watch.active.load(Ordering::Acquire) == 0 {
-+            return;
-+        }
-+        let sync = self.pool_watch.sync.lock().clone();
-+        let Some(sync) = sync else {
-+            return;
-+        };
-+        let snapshots: Vec<(u64, rt::Block, Vec<u64>)> = {
-+            let blocks = self.pool_watch.blocks.lock();
-+            blocks
-+                .values()
-+                .filter(|entry| entry.active_textures > 0)
-+                .map(|entry| (entry.gpa, entry.block.clone(), entry.watched_mask.clone()))
-+                .collect()
-+        };
-+        let mut runs = Vec::new();
-+        for (gpa, block, mask) in snapshots {
-+            runs.clear();
-+            sync(gpa, &mask, &mut runs);
-+            for &(start, end) in &runs {
-+                if start < end {
-+                    let _ = block.host_writes_done(start, end);
-+                }
-+            }
-+        }
++        self.pool_watch.sync_with(|block, start, end| {
++            let _ = block.host_writes_done(start, end);
++        });
 +    }
 +
      /// The known block that holds the `length` bytes at GPU address `address`, and their offset
      /// in it.
      pub fn at(&self, address: u64, length: u64) -> Option<(rt::Block, u64)> {
-@@ -3442,7 +3610,16 @@ impl RtObj<RtBuffer> {
+@@ -3442,7 +3629,16 @@ impl RtObj<RtBuffer> {
      ) {
          if let Some(texture) = texture {
              let bytes = texel_bytes(desc, offset, bytes_per_row, self.byte_length());
@@ -418,6 +437,97 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..ac3fdd2aa00fc39c9d74e953281a47e7
 +            }
          }
      }
+ }
+@@ -9872,4 +10068,90 @@ mod tests {
+         // SAFETY: deallocator ran; matches `alloc_zeroed`.
+         unsafe { std::alloc::dealloc(memory, layout) };
+     }
++
++    #[test]
++    fn on_vulkan_sync_pool_watches_serializes_dirty_consumption_and_announce() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        use std::sync::mpsc;
++
++        let platform = RtPlatform::new();
++        let device = platform
++            .system_default_device()
++            .expect("an rt device on the GPU");
++        let block = device
++            .rt()
++            .take_block(rt::MemoryClass::Shared, 65536)
++            .expect("a Shared block");
++        let block_id = block.id;
++        let known = device.known_blocks().clone();
++        assert!(known.know(block).is_some());
++
++        let dirty = Arc::new(AtomicBool::new(true));
++        let dirty_cb = Arc::clone(&dirty);
++        known.set_pool_watch_sync(Arc::new(move |_gpa, mask, runs| {
++            if mask.first().copied().unwrap_or(0) & 1 != 0
++                && dirty_cb.swap(false, Ordering::AcqRel)
++            {
++                runs.push((0, 4096));
++            }
++        }));
++        known.note_pool_gpa(block_id, 0x10_0000_0000);
++        let hold = known
++            .watch_pool_range(block_id, 0, 4096)
++            .expect("watched pool range");
++
++        let (entered_tx, entered_rx) = mpsc::channel();
++        let (release_tx, release_rx) = mpsc::channel();
++        let announced = Arc::new(AtomicBool::new(false));
++        let announced_t1 = Arc::clone(&announced);
++        let announced_t2 = Arc::clone(&announced);
++        let known_t1 = known.clone();
++        let known_t2 = known.clone();
++
++        // Thread 1 (context A): consumes the dirty bit in sync(), then pauses BEFORE
++        // host_writes_done() completes.
++        let t1 = std::thread::spawn(move || {
++            known_t1.pool_watch.sync_with(|blk, start, end| {
++                let _ = entered_tx.send(());
++                let _ = release_rx.recv();
++                let _ = blk.host_writes_done(start, end);
++                announced_t1.store(true, Ordering::Release);
++            });
++        });
++
++        entered_rx
++            .recv_timeout(Duration::from_secs(5))
++            .expect("context A consumed dirty bit and paused before host_writes_done");
++        assert!(
++            !dirty.load(Ordering::Acquire),
++            "dirty bit already cleared by context A"
++        );
++
++        // Thread 2 (context B): starts a concurrent commit sync while context A is paused.
++        // It must block until context A finishes host_writes_done().
++        let t2_done = Arc::new(AtomicBool::new(false));
++        let t2_done_bg = Arc::clone(&t2_done);
++        let t2 = std::thread::spawn(move || {
++            known_t2.sync_pool_watches();
++            assert!(
++                announced_t2.load(Ordering::Acquire),
++                "context B returned before context A announced host_writes_done"
++            );
++            t2_done_bg.store(true, Ordering::Release);
++        });
++
++        std::thread::sleep(Duration::from_millis(50));
++        assert!(
++            !t2_done.load(Ordering::Acquire),
++            "context B must stay blocked while context A has not finished host_writes_done"
++        );
++
++        let _ = release_tx.send(());
++        t1.join().expect("context A thread");
++        t2.join().expect("context B thread");
++        assert!(t2_done.load(Ordering::Acquire));
++
++        drop(hold);
++        let _ = known.forget(block_id);
++    }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 index 0176e2b112f1760f4adc7086120a150f004e5ea8..c3a592b7a2b662275218b3331bde715b4f46e27a 100644
