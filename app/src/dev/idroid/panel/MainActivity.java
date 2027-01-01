@@ -122,9 +122,19 @@ public class MainActivity extends Activity {
     private boolean gestureLineOverridden;
     private boolean hadSavedGestureLine;
     private int savedGestureLine;
+    private boolean backInsetOverridden;
+    private boolean hadSavedBackInset;
+    private String savedBackInsetLeft;
+    private String savedBackInsetRight;
     private boolean refreshRateOverridden;
     private boolean hadSavedRefreshRate;
     private int savedRefreshRate;
+    private boolean savedUserRefreshRateValid;
+    private int savedUserRefreshRateSys;
+    private int savedUserRefreshRateSec;
+    private boolean savedMinPeakRefreshValid;
+    private String savedMinRefreshRate;
+    private String savedPeakRefreshRate;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
@@ -204,6 +214,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean isDisplayRateCapped() {
+        if (Gpu.RefreshMode.current(this) == Gpu.RefreshMode.FORCE_120) return false;
         return powerSave || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
     }
 
@@ -1175,6 +1186,7 @@ public class MainActivity extends Activity {
         }
         applyImmersiveMode();
         applyHyperOsGestureBar();
+        applyBackGestureSuppression();
         applyHyperOsRefreshRate();
         if (AppSettings.isPinned(this)) {
             wasPinned = true;
@@ -1225,9 +1237,47 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Temporarily lift HyperOS's per-app 60 Hz cap while focused on 90/120 Hz displays in AUTO mode. */
+    /** Zero AOSP EdgeBackGestureHandler's left/right inset scales while focused so the Android back chevron never shows. */
+    private void applyBackGestureSuppression() {
+        if (!suppressBackGesture(this) || !resumed || !hasWindowFocus()
+                || isInMultiWindowMode() || isInPictureInPictureMode() || !hasSecureSettingsPermission()) {
+            if (!suppressBackGesture(this)) restoreBackGestureSuppression();
+            return;
+        }
+        try {
+            android.content.ContentResolver cr = getContentResolver();
+            if (!backInsetOverridden) {
+                savedBackInsetLeft = android.provider.Settings.Secure.getString(cr, "back_gesture_inset_scale_left");
+                savedBackInsetRight = android.provider.Settings.Secure.getString(cr, "back_gesture_inset_scale_right");
+                hadSavedBackInset = true;
+                backInsetOverridden = true;
+            }
+            android.provider.Settings.Secure.putFloat(cr, "back_gesture_inset_scale_left", 0f);
+            android.provider.Settings.Secure.putFloat(cr, "back_gesture_inset_scale_right", 0f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void restoreBackGestureSuppression() {
+        if (!backInsetOverridden || !hadSavedBackInset) return;
+        backInsetOverridden = false;
+        hadSavedBackInset = false;
+        if (!hasSecureSettingsPermission()) return;
+        try {
+            android.content.ContentResolver cr = getContentResolver();
+            String l = (savedBackInsetLeft == null || savedBackInsetLeft.isEmpty()) ? "1.0" : savedBackInsetLeft;
+            String r = (savedBackInsetRight == null || savedBackInsetRight.isEmpty()) ? "1.0" : savedBackInsetRight;
+            android.provider.Settings.Secure.putString(cr, "back_gesture_inset_scale_left", l);
+            android.provider.Settings.Secure.putString(cr, "back_gesture_inset_scale_right", r);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Temporarily lift HyperOS's per-app 60 Hz cap in AUTO, or lock 120 Hz while focused in FORCE_120 mode. */
     private void applyHyperOsRefreshRate() {
-        if (Gpu.RefreshMode.current(this) != Gpu.RefreshMode.AUTO || isDisplayRateCapped()) {
+        Gpu.RefreshMode mode = Gpu.RefreshMode.current(this);
+        boolean force120 = mode == Gpu.RefreshMode.FORCE_120;
+        if ((!force120 && mode != Gpu.RefreshMode.AUTO) || isDisplayRateCapped()) {
             WindowManager.LayoutParams attrs = getWindow().getAttributes();
             if (attrs.preferredDisplayModeId != 0) {
                 attrs.preferredDisplayModeId = 0;
@@ -1236,6 +1286,9 @@ public class MainActivity extends Activity {
             }
             restoreHyperOsRefreshRate();
             return;
+        }
+        if (force120 && panel != null) {
+            panel.refreshDisplayRate();
         }
         if (!resumed || !hasWindowFocus() || isInMultiWindowMode() || isInPictureInPictureMode()
                 || !hasSecureSettingsPermission()) {
@@ -1247,12 +1300,12 @@ public class MainActivity extends Activity {
                     cr, "user_refresh_rate",
                     android.provider.Settings.Secure.getInt(cr, "user_refresh_rate", 0));
             int peakHz = Math.round(android.provider.Settings.System.getFloat(cr, "peak_refresh_rate", 0f));
-            int targetHz = Math.max(userHz, peakHz);
+            int targetHz = force120 ? 120 : Math.max(userHz, peakHz);
             if (targetHz < 90) return;
             int cur = android.provider.Settings.Secure.getInt(cr, "miui_refresh_rate", -1);
-            if (cur > 0 && cur < targetHz) {
+            if (force120 || (cur > 0 && cur < targetHz)) {
                 if (!refreshRateOverridden) {
-                    savedRefreshRate = cur;
+                    savedRefreshRate = cur > 0 ? cur : targetHz;
                     hadSavedRefreshRate = true;
                     refreshRateOverridden = true;
                 }
@@ -1262,22 +1315,70 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
+            if (force120) {
+                if (!savedUserRefreshRateValid) {
+                    savedUserRefreshRateSys = android.provider.Settings.System.getInt(cr, "user_refresh_rate", -1);
+                    savedUserRefreshRateSec = android.provider.Settings.Secure.getInt(cr, "user_refresh_rate", -1);
+                    savedUserRefreshRateValid = true;
+                }
+                try { android.provider.Settings.System.putInt(cr, "user_refresh_rate", 120); } catch (Throwable ignored) {}
+                try { android.provider.Settings.Secure.putInt(cr, "user_refresh_rate", 120); } catch (Throwable ignored) {}
+                if (!savedMinPeakRefreshValid) {
+                    savedMinRefreshRate = android.provider.Settings.System.getString(cr, "min_refresh_rate");
+                    savedPeakRefreshRate = android.provider.Settings.System.getString(cr, "peak_refresh_rate");
+                    savedMinPeakRefreshValid = true;
+                }
+                try { android.provider.Settings.System.putFloat(cr, "min_refresh_rate", 120f); } catch (Throwable ignored) {}
+                try { android.provider.Settings.System.putFloat(cr, "peak_refresh_rate", 120f); } catch (Throwable ignored) {}
+            }
         } catch (RuntimeException ignored) {
         }
     }
 
     private void restoreHyperOsRefreshRate() {
-        if (!refreshRateOverridden || !hadSavedRefreshRate) return;
-        refreshRateOverridden = false;
-        hadSavedRefreshRate = false;
-        if (!hasSecureSettingsPermission()) return;
-        try {
-            android.provider.Settings.Secure.putInt(getContentResolver(), "miui_refresh_rate", savedRefreshRate);
+        if (!hasSecureSettingsPermission()) {
+            refreshRateOverridden = false;
+            hadSavedRefreshRate = false;
+            savedUserRefreshRateValid = false;
+            savedMinPeakRefreshValid = false;
+            return;
+        }
+        android.content.ContentResolver cr = getContentResolver();
+        if (refreshRateOverridden && hadSavedRefreshRate) {
+            refreshRateOverridden = false;
+            hadSavedRefreshRate = false;
             try {
-                android.provider.Settings.System.putInt(getContentResolver(), "miui_refresh_rate", savedRefreshRate);
-            } catch (Throwable ignored) {
+                android.provider.Settings.Secure.putInt(cr, "miui_refresh_rate", savedRefreshRate);
+                try {
+                    android.provider.Settings.System.putInt(cr, "miui_refresh_rate", savedRefreshRate);
+                } catch (Throwable ignored) {
+                }
+            } catch (RuntimeException ignored) {
             }
-        } catch (RuntimeException ignored) {
+        }
+        if (savedUserRefreshRateValid) {
+            savedUserRefreshRateValid = false;
+            try {
+                if (savedUserRefreshRateSys > 0)
+                    android.provider.Settings.System.putInt(cr, "user_refresh_rate", savedUserRefreshRateSys);
+            } catch (Throwable ignored) {}
+            try {
+                if (savedUserRefreshRateSec > 0)
+                    android.provider.Settings.Secure.putInt(cr, "user_refresh_rate", savedUserRefreshRateSec);
+            } catch (Throwable ignored) {}
+        }
+        if (savedMinPeakRefreshValid) {
+            savedMinPeakRefreshValid = false;
+            try {
+                if (savedMinRefreshRate != null && !savedMinRefreshRate.isEmpty())
+                    android.provider.Settings.System.putString(cr, "min_refresh_rate", savedMinRefreshRate);
+                else
+                    android.provider.Settings.System.putFloat(cr, "min_refresh_rate", 60f);
+            } catch (Throwable ignored) {}
+            try {
+                if (savedPeakRefreshRate != null && !savedPeakRefreshRate.isEmpty())
+                    android.provider.Settings.System.putString(cr, "peak_refresh_rate", savedPeakRefreshRate);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -1840,7 +1941,9 @@ public class MainActivity extends Activity {
         applyPanelBrightness();
         applyImmersiveMode();
         applyHyperOsGestureBar();
+        applyBackGestureSuppression();
         applyHyperOsRefreshRate();
+        if (sound != null) sound.reportAudioEq();
         maybePinOnStartup();
         if (!AppSettings.isPinned(this) && !isKeyguardLocked()) {
             resumedWhileUnpinned = true;
@@ -1887,6 +1990,7 @@ public class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         restoreHyperOsGestureBar();
+        restoreBackGestureSuppression();
         restoreHyperOsRefreshRate();
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
@@ -1920,6 +2024,7 @@ public class MainActivity extends Activity {
             } else floatWatchIfReady();
             applyImmersiveMode();
             applyHyperOsGestureBar();
+            applyBackGestureSuppression();
             syncDisplayRefreshRate();
             applyHyperOsRefreshRate();
             maybePinOnStartup();
@@ -1932,6 +2037,7 @@ public class MainActivity extends Activity {
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
             restoreHyperOsGestureBar();
+            restoreBackGestureSuppression();
             restoreHyperOsRefreshRate();
         }
     }
@@ -2376,6 +2482,7 @@ public class MainActivity extends Activity {
     protected void onStop() {
         syncPinState();
         restoreHyperOsGestureBar();
+        restoreBackGestureSuppression();
         restoreHyperOsRefreshRate();
         android.os.PowerManager pm = powerManager;
         boolean interactive = pm == null || pm.isInteractive();
@@ -2479,6 +2586,7 @@ public class MainActivity extends Activity {
         if (batteryDialog != null) { batteryDialog.dismiss(); batteryDialog = null; }
         if (mac && isFinishing()) ExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         restoreHyperOsGestureBar();
+        restoreBackGestureSuppression();
         restoreHyperOsRefreshRate();
         super.onDestroy();
     }

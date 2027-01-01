@@ -482,9 +482,7 @@ final class Kernel {
             LogShare.beforeBoot(home);
             Pin.wrapOrWiden(cmd, 1, "--all-cpus");  // S20: keep ikernel and its guests off the M5 cores (#1961)
             ProcessBuilder builder = new ProcessBuilder(cmd);
-            String hole = device.iphone() && (display != null || !PhoneDisplay.panel(extra))
-                    ? Device.cameraHole(c, display) : null;
-            if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+            // Keep stock iPhone 18 Pro Max Dynamic Island vertical alignment; do not shift it to Android's cutout.
             process = builder
                     .directory(home)
                     .redirectErrorStream(true)

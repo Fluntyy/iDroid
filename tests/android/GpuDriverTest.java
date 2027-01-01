@@ -680,6 +680,8 @@ public class GpuDriverTest {
                 throw new AssertionError("tvOS explicit AUTO refresh mode must be preserved");
             if (Gpu.RefreshMode.resolve("HZ30", false, Device.TV, false) != Gpu.RefreshMode.HZ30)
                 throw new AssertionError("tvOS explicit HZ30 refresh mode must be preserved");
+            if (Gpu.RefreshMode.resolve("FORCE_120", false, Device.PHONE, false) != Gpu.RefreshMode.FORCE_120)
+                throw new AssertionError("iPhone explicit FORCE_120 refresh mode must be preserved");
             if (Gpu.RefreshMode.resolve(null, false, Device.TV, true) != Gpu.RefreshMode.AUTO)
                 throw new AssertionError("tvOS external unset refresh mode must stay AUTO");
             if (Gpu.RefreshMode.resolve(null, false, Device.PHONE, false) != Gpu.RefreshMode.AUTO)

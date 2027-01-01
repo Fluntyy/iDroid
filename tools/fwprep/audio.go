@@ -27,7 +27,7 @@ const (
 	padStereoAudioVersion = "stereo-1\n"
 	phoneFlatAudioDir     = "Library/Audio/.Tunings.idroid-flat"
 	phoneFlatAudioStamp   = "Library/Audio/.Tunings.idroid-flat/.idroid-flat-audio"
-	phoneFlatAudioVersion = "flat-1\n"
+	phoneFlatAudioVersion = "flat-2\n"
 )
 
 var audioExchangeDirs = exchangeDirs
@@ -194,6 +194,81 @@ func patchVolumeTaperData(raw []byte) []byte {
 		}
 	}
 	return out
+}
+
+func defaultBypassVolumeEffect(useVugd bool) map[string]any {
+	name := "AUVolumeTaper"
+	subtype := uint64(0x766f6c74) // 'volt'
+	if useVugd {
+		name = "AUVolume"
+		subtype = uint64(0x766f6c69) // 'voli'
+	}
+	return map[string]any{
+		"displayname": name,
+		"bypass":      uint64(1),
+		"aupreset": map[string]any{
+			"type":         uint64(0x61756678), // 'aufx'
+			"subtype":      subtype,
+			"manufacturer": uint64(0x6170706c), // 'appl'
+			"version":      uint64(0),
+			"name":         "Untitled",
+		},
+	}
+}
+
+// rewriteFlatPhoneAustrip strips Apple speaker DSP effects and ensures the graph's volume box
+// (AUVolume for vugd, AUVolumeTaper for vtvs) is explicitly present with bypass=1. On iPhone
+// AID8008, speaker_*.austrip omits AUVolume, so an empty strip leaves AUVolume active at low gain
+// on top of Android's STREAM_MUSIC volume control.
+func rewriteFlatPhoneAustrip(raw []byte, useVugd bool) ([]byte, error) {
+	var doc map[string]any
+	if len(raw) > 0 {
+		stripped, err := rewriteSpeakerAustrip(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := plist.Unmarshal(stripped, &doc); err != nil {
+			return nil, err
+		}
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	wantName := "AUVolumeTaper"
+	if useVugd {
+		wantName = "AUVolume"
+	}
+	strips, _ := doc["strips"].([]any)
+	if len(strips) == 0 {
+		strips = []any{map[string]any{"effects": []any{defaultBypassVolumeEffect(useVugd)}}}
+		doc["strips"] = strips
+		return plist.Marshal(doc, plist.BinaryFormat)
+	}
+	for i, s := range strips {
+		strip, ok := s.(map[string]any)
+		if !ok {
+			continue
+		}
+		effects, _ := strip["effects"].([]any)
+		found := false
+		for _, item := range effects {
+			eff, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if n, _ := eff["displayname"].(string); n == wantName {
+				eff["bypass"] = uint64(1)
+				found = true
+			}
+		}
+		if !found {
+			effects = append(effects, defaultBypassVolumeEffect(useVugd))
+		}
+		strip["effects"] = effects
+		strips[i] = strip
+	}
+	doc["strips"] = strips
+	return plist.Marshal(doc, plist.BinaryFormat)
 }
 
 func rewriteSpeakerAustrip(raw []byte) ([]byte, error) {
@@ -849,11 +924,13 @@ func preparePhoneFlatAudio(root string) error {
 			if a, ok := cfg["austrip"].(string); ok && validTuningName(a) {
 				austripName = a
 			}
-			if rawAu, _, _, err := readGuestFileWithMeta(guest, filepath.Join(vadRel, austripName+".austrip")); err == nil {
-				if outAu, err := rewriteSpeakerAustrip(rawAu); err == nil {
-					if err := writeFileAtomic(filepath.Join(boardOut, austripName+".austrip"), outAu); err != nil {
-						return err
-					}
+			var rawAu []byte
+			if b, _, _, err := readGuestFileWithMeta(guest, filepath.Join(vadRel, austripName+".austrip")); err == nil {
+				rawAu = b
+			}
+			if outAu, err := rewriteFlatPhoneAustrip(rawAu, volCmd == "vugd"); err == nil {
+				if err := writeFileAtomic(filepath.Join(boardOut, austripName+".austrip"), outAu); err != nil {
+					return err
 				}
 			}
 			configs[key] = cfg

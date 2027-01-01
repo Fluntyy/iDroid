@@ -709,6 +709,22 @@ func TestPreparePhoneFlatAudio(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(vad, "speaker_general.dspg"), []byte(origGraph), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate iPhone AID8008: source .austrip omits AUVolume completely.
+	origAu, err := plist.Marshal(map[string]any{
+		"strips": []any{
+			map[string]any{
+				"effects": []any{
+					map[string]any{"displayname": "AUVariableEQV2", "bypass": uint64(0)},
+				},
+			},
+		},
+	}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vad, "speaker_general.austrip"), origAu, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cfg := map[string]any{
 		"Configurations": map[string]any{
 			"speaker_general": map[string]any{
@@ -741,6 +757,32 @@ func TestPreparePhoneFlatAudio(t *testing.T) {
 	}
 	if strings.Contains(string(flatGraph), "AUVariableEQV2") || !strings.Contains(string(flatGraph), "AUVolume") {
 		t.Fatalf("unexpected flat graph: %s", flatGraph)
+	}
+	// Flat .austrip must explicitly bypass AUVolume even when omitted from source .austrip.
+	flatAuRaw, err := os.ReadFile(filepath.Join(root, phoneFlatAudioDir, "AID8008/VAD/speaker_general.austrip"))
+	if err != nil {
+		t.Fatalf("missing flat austrip: %v", err)
+	}
+	var flatAu map[string]any
+	if _, err := plist.Unmarshal(flatAuRaw, &flatAu); err != nil {
+		t.Fatalf("unmarshal flat austrip: %v", err)
+	}
+	strips, _ := flatAu["strips"].([]any)
+	if len(strips) == 0 {
+		t.Fatalf("expected non-empty strips in flat austrip")
+	}
+	effects, _ := strips[0].(map[string]any)["effects"].([]any)
+	foundBypass := false
+	for _, e := range effects {
+		m, _ := e.(map[string]any)
+		if m["displayname"] == "AUVolume" {
+			if bp, _ := asUint64(m["bypass"]); bp == 1 {
+				foundBypass = true
+			}
+		}
+	}
+	if !foundBypass {
+		t.Fatalf("expected AUVolume bypass=1 in flat austrip, got %+v", effects)
 	}
 	// Idempotent second call.
 	if err := preparePhoneFlatAudio(root); err != nil {

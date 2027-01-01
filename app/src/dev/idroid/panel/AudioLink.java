@@ -249,39 +249,32 @@ final class AudioLink {
     static boolean isExternalAudioOutput(AudioDeviceInfo d) {
         if (d == null || !d.isSink()) return false;
         int t = d.getType();
-        return t != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                && t != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                && t != AudioDeviceInfo.TYPE_TELEPHONY
-                && t != AudioDeviceInfo.TYPE_UNKNOWN;
+        return t == AudioDeviceInfo.TYPE_USB_DEVICE
+                || t == AudioDeviceInfo.TYPE_USB_HEADSET
+                || t == AudioDeviceInfo.TYPE_USB_ACCESSORY
+                || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || t == AudioDeviceInfo.TYPE_LINE_ANALOG
+                || t == AudioDeviceInfo.TYPE_LINE_DIGITAL
+                || t == AudioDeviceInfo.TYPE_HDMI
+                || t == AudioDeviceInfo.TYPE_HDMI_ARC
+                || t == AudioDeviceInfo.TYPE_HEARING_AID
+                || (Build.VERSION.SDK_INT >= 31 && (t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        || t == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                        || t == AudioDeviceInfo.TYPE_HDMI_EARC))
+                || (Build.VERSION.SDK_INT >= 33 && t == AudioDeviceInfo.TYPE_BLE_BROADCAST);
     }
 
     static boolean detectExternalMediaRoute(Context c, AudioTrack activeTrack) {
-        if (activeTrack != null) {
+        if (activeTrack != null && activeTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
             AudioDeviceInfo routed = activeTrack.getRoutedDevice();
             if (routed != null) return isExternalAudioOutput(routed);
         }
         AudioManager am = c.getSystemService(AudioManager.class);
         if (am == null) return false;
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-            int t = d.getType();
-            if (t == AudioDeviceInfo.TYPE_USB_DEVICE
-                    || t == AudioDeviceInfo.TYPE_USB_HEADSET
-                    || t == AudioDeviceInfo.TYPE_USB_ACCESSORY
-                    || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-                    || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
-                    || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
-                    || t == AudioDeviceInfo.TYPE_LINE_ANALOG
-                    || t == AudioDeviceInfo.TYPE_LINE_DIGITAL
-                    || t == AudioDeviceInfo.TYPE_HDMI
-                    || t == AudioDeviceInfo.TYPE_HDMI_ARC
-                    || t == AudioDeviceInfo.TYPE_AUX_LINE
-                    || t == AudioDeviceInfo.TYPE_HEARING_AID
-                    || (Build.VERSION.SDK_INT >= 31 && (t == AudioDeviceInfo.TYPE_BLE_HEADSET
-                            || t == AudioDeviceInfo.TYPE_BLE_SPEAKER
-                            || t == AudioDeviceInfo.TYPE_HDMI_EARC))
-                    || (Build.VERSION.SDK_INT >= 33 && t == AudioDeviceInfo.TYPE_BLE_BROADCAST)) {
-                return true;
-            }
+            if (isExternalAudioOutput(d)) return true;
         }
         return false;
     }
@@ -814,6 +807,7 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
                         trackActive = true;
+                        reportAudioEq();
                         if (!applyFocusGain(track)) break;
                         int w = writeFully(track, pcm, buf, usable);
                         written += w / frame;

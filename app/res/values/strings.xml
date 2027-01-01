@@ -316,6 +316,8 @@
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_120">Force 120 Hz</string>
+    <string name="settings_refresh_120_detail">Locks 120 Hz while in front and disables idle/thermal drops to 60 Hz</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">Steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>

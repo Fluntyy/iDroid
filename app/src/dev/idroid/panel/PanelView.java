@@ -179,7 +179,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     };
     /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
     private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
-    private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
+    private static final float GESTURE_EXCLUSION_WIDTH_DP = 64f;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */
     private static final float SPLASH_WIDTH = 0.22f;
@@ -2098,10 +2098,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
     private int effectiveHz(boolean saver) {
+        if (Gpu.RefreshMode.current(getContext()) == Gpu.RefreshMode.FORCE_120) return 120;
         if (!saver) return requestedHz;
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
+    }
+
+    /** Re-applies the window and surface refresh-rate request immediately (e.g. after returning from Settings). */
+    void refreshDisplayRate() {
+        applyRateNow();
     }
 
     /**
@@ -2121,15 +2127,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz);
+        final boolean force120 = Gpu.RefreshMode.current(getContext()) == Gpu.RefreshMode.FORCE_120;
+        final int targetHz = force120 ? 120 : hz;
+        DisplayLink.frameRate(this, targetHz);
         post(() -> {
+            if (force120 && Build.VERSION.SDK_INT >= 31) {
+                try {
+                    Surface s = getHolder().getSurface();
+                    if (s != null && s.isValid()) {
+                        s.setFrameRate(120f,
+                                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                Surface.CHANGE_FRAME_RATE_ALWAYS);
+                    }
+                } catch (RuntimeException ignored) { }
+            }
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
+                boolean enough = m.getRefreshRate() > targetHz - 1, bestEnough = best != null && best.getRefreshRate() > targetHz - 1;
                 if (best == null || (enough && !bestEnough)
                         || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
                                                             : m.getRefreshRate() > best.getRefreshRate())))

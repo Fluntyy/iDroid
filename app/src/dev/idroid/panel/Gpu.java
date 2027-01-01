@@ -941,14 +941,19 @@ final class Gpu {
         // or mid/low-tier CPUs) and on low-RAM/small-floor non-phone guests so high-refresh
         // panels do not saturate GPU bandwidth or swap.
         // The single visionOS framebuffer runs at the compositor's fixed 60 Hz.
-        boolean cap60 = device.iphone()
+        boolean externalTv = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+        RefreshMode mode = device == Device.VISION ? RefreshMode.HZ60 : RefreshMode.current(c, device, externalTv);
+        boolean force120 = mode == RefreshMode.FORCE_120;
+        boolean cap60 = !force120 && (device.iphone()
                 ? capsAutoRefreshTo60(device, a, Setup.totalMemory(c),
                         defaultDisplayShortSide(c), DeviceTier.isMidLowCpu())
-                : capsAutoRefreshTo60(device, a, Setup.totalMemory(c), 0, false);
+                : capsAutoRefreshTo60(device, a, Setup.totalMemory(c), 0, false));
         float allowed = device == Device.VISION ? 60 : allowedRate(c, device, cap60);
-        boolean externalTv = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
-        int limit = device == Device.VISION ? 60 : RefreshMode.current(c, device, externalTv).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
+        if (force120) {
+            allowed = Math.max(allowed, 120f);
+        } else if (mode.hz > 0 && allowed > mode.hz) {
+            allowed = mode.hz;
+        }
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         // Disable CoreAnimation's 60 Hz APT cap on high-refresh iOS displays (Androi 780f2b2e).
         if (device.ios() && Math.round(allowed) > 60)
@@ -963,6 +968,7 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        FORCE_120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -1010,7 +1016,9 @@ final class Gpu {
      * selected ceiling bounded by the screen, including equality; Auto remains 0.
      */
     static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+        RefreshMode mode = RefreshMode.current(c);
+        if (mode == RefreshMode.FORCE_120) return 120;
+        int limit = mode.hz;
         if (limit <= 0) return 0;
         float rate = Math.min(limit, allowedRate(c, false));
         return rate >= 10 ? Math.round(rate) : 0;
