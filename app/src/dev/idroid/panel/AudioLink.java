@@ -262,19 +262,6 @@ final class AudioLink {
         }
         AudioManager am = c.getSystemService(AudioManager.class);
         if (am == null) return false;
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                AudioAttributes media = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
-                for (AudioDeviceInfo d : am.getDevicesForAttributes(media)) {
-                    if (isExternalAudioOutput(d)) return true;
-                }
-                return false;
-            } catch (RuntimeException ignored) {
-                // Fall through to connected-outputs scan.
-            }
-        }
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
             int t = d.getType();
             if (t == AudioDeviceInfo.TYPE_USB_DEVICE
