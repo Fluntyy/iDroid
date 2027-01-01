@@ -22,6 +22,7 @@ char g_root_machine[32] = "iPhone14,7";
 bool g_loaded = false;
 bool g_model_overridden = false;
 unsigned g_scale = 3;
+char g_release[16] = "27.2.0";
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
@@ -67,6 +68,8 @@ const Identity& get() {
     }
     line = nl ? nl + 1 : nullptr;
   }
+  // "Darwin Kernel Version 24.6.0: ..."
+  sscanf(g_id.kern_version, "Darwin Kernel Version %15[0-9.]", g_release);
   if (!g_id.panel_width || !g_id.panel_height || !g_id.panel_ppi) {
     Identity phone;
     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
@@ -74,7 +77,12 @@ const Identity& get() {
   return g_id;
 }
 
-unsigned display_scale() { return g_scale; }
+const char* os_release() {
+  get();
+  return g_release;
+}
+
+unsigned display_scale() { return vision() ? 2 : g_scale; }
 
 bool configure_device_model(const char* model) {
   if (!model || !ios()) return false;
@@ -178,8 +186,10 @@ bool tv() {
   return strncmp(g_root_machine, "AppleTV", 7) == 0 || homeview();
 }
 bool watch() { get(); return strncmp(g_root_machine, "Watch", 5) == 0; }
+bool vision() { get(); return strcmp(g_root_machine, "RealityDevice14,1") == 0; }
 bool mac() { get(); return strncmp(g_root_machine, "Mac", 3) == 0; }
 
 bool ios() { return phone() || strncmp(g_root_machine, "iPad", 4) == 0; }
+bool older() { return atoi(get().os_version) < 27 && ios(); }
 
 }  // namespace idroid::identity

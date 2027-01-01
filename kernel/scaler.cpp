@@ -442,11 +442,9 @@ std::vector<Tap> taps(int64_t pos, int64_t step, int count, int size) {
   return result;
 }
 
-// Between 420v and 420f each component maps on its own: Csc's diagonal and offset for it.
-struct RangeMap {
-  bool active = false;
-  int32_t m = 4096;
-  int64_t off = 2048;
+struct YuvFilter {
+  const PlaneCopy& plane;
+  std::vector<Tap> x, y;
 };
 
 struct ScaleJob {
@@ -647,8 +645,8 @@ inline void transpose_store_4x4_u16(const uint8_t (*src)[64], int col_byte_off, 
 #endif
 
 template <int channels, bool turn>
-void scale_rows(void* ctx, int first, int last) {
-  const auto& job = *static_cast<const ScaleJob*>(ctx);
+void filter_yuv8_rows(void* ctx, int first, int last) {
+  const auto& job = *static_cast<const YuvFilter*>(ctx);
   const PlaneCopy& c = job.plane;
   const Plane& src = c.s->pl[c.plane];
   const Plane& dst = c.d->pl[c.plane];
@@ -660,7 +658,8 @@ void scale_rows(void* ctx, int first, int last) {
   for (int base = x0; base < x1; base += tile) {
     const int n = std::min(tile, x1 - base);
     // Adjacent source rows occupy opposite slots. Enlarging an image can
-    // reuse both horizontally filtered rows for several output lines.
+    // reuse both horizontally filtered rows for several output lines. At the same
+    // height or a smaller one the gain is the taps and the blend of whole rows alone.
     uint16_t cache[2][tile * channels];
     int tag[2] = {-1, -1};
     auto line = [&](int sy) {
@@ -724,31 +723,7 @@ void scale_rows(void* ctx, int first, int last) {
   }
 }
 
-// (Between surfaces of one RGB format the colour conversion is the identity.)
-void copy_or_scale_rgb32(const PlaneCopy& c, int rows, bool turn) {
-  const Plane& src = c.s->pl[0];
-  const Plane& dst = c.d->pl[0];
-  const Walk& w = c.walk[0];
-  const int width = c.x1 - c.x0;
-  constexpr int one = 1 << 16;
-  if (!turn && !((w.x0 | w.y0) & (one - 1)) && w.dxx == one && w.dyy == one && w.dxy == 0 && w.dyx == 0 &&
-      w.x0 >= 0 && w.y0 >= 0 && (w.x0 >> 16) + width <= src.w && (w.y0 >> 16) + rows <= src.h) {
-    const size_t row_bytes = size_t(width) * 4;
-    for (int y = 0; y < rows; ++y) {
-      const uint8_t* sp = src.p + uint64_t((w.y0 >> 16) + y) * src.stride + uint64_t(w.x0 >> 16) * 4;
-      uint8_t* dp = dst.p + uint64_t(c.y0 + y) * dst.stride + uint64_t(c.x0) * 4;
-      memcpy(dp, sp, row_bytes);
-    }
-    return;
-  }
-  const int64_t step = turn ? w.dxy : w.dyy;
-  ScaleJob job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
-               taps(w.y0, step, turn ? width : rows, src.h), RangeMap{}};
-  auto fn = turn ? scale_rows<4, true> : scale_rows<4, false>;
-  Pool::run(rows, fn, &job);
-}
-
-void copy_or_scale_yuv8(const PlaneCopy& c, int rows, bool turn, bool same_range) {
+bool try_copy_or_filter_yuv8(const PlaneCopy& c, int rows, bool turn) {
   const Plane& src = c.s->pl[c.plane];
   const Plane& dst = c.d->pl[c.plane];
   const Walk& w = c.walk[c.plane];
@@ -764,40 +739,12 @@ void copy_or_scale_yuv8(const PlaneCopy& c, int rows, bool turn, bool same_range
       lut[v] = code8(uint32_t(std::clamp<int64_t>(r, 0, 65535)));
     }
   }
-  if (!((w.x0 | w.y0) & (one - 1))) {
-    if (w.dxx == one && w.dyy == one && w.dxy == 0 && w.dyx == 0 &&
-        w.x0 >= 0 && w.y0 >= 0 && (w.x0 >> 16) + width <= src.w && (w.y0 >> 16) + rows <= src.h) {
-      const size_t row_bytes = size_t(width) * src.bpe;
-      for (int y = 0; y < rows; ++y) {
-        const uint8_t* sp = src.p + uint64_t((w.y0 >> 16) + y) * src.stride + uint64_t(w.x0 >> 16) * src.bpe;
-        uint8_t* dp = dst.p + uint64_t(c.y0 + y) * dst.stride + uint64_t(c.x0) * dst.bpe;
-        if (same_range) {
-          memcpy(dp, sp, row_bytes);
-        } else {
-          for (size_t i = 0; i < row_bytes; ++i) dp[i] = lut[sp[i]];
-        }
-      }
-      return;
-    }
-    if (turn && w.dxx == 0 && w.dyy == 0 && (w.dxy == one || w.dxy == -one) && (w.dyx == one || w.dyx == -one)) {
-      const int sx0 = int(w.x0 >> 16), sy0 = int(w.y0 >> 16);
-      const int dx = int(w.dyx >> 16), dy = int(w.dxy >> 16);
-      const int sx1 = sx0 + dx * (rows - 1), sy1 = sy0 + dy * (width - 1);
-      if (std::min(sx0, sx1) >= 0 && std::max(sx0, sx1) < src.w &&
-          std::min(sy0, sy1) >= 0 && std::max(sy0, sy1) < src.h) {
-        YuvTurnCopy job{c, sx0, sy0, dx, dy, width, same_range ? nullptr : lut};
-        auto fn = c.plane ? copy_yuv8_turn1to1_rows<2> : copy_yuv8_turn1to1_rows<1>;
-        Pool::run(rows, fn, &job);
-        return;
-      }
-    }
-  }
-  // Any other scale, either way: the axes stay separate, so the taps of each are worked out once.
+  // A quarter turn advances along the source's vertical axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;
-  ScaleJob job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
-               taps(w.y0, step, turn ? width : rows, src.h), rng};
-  auto fn = turn ? (c.plane ? scale_rows<2, true> : scale_rows<1, true>)
-                 : (c.plane ? scale_rows<2, false> : scale_rows<1, false>);
+  YuvFilter job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
+                taps(w.y0, step, turn ? width : rows, src.h)};
+  auto fn = turn ? (c.plane ? filter_yuv8_rows<2, true> : filter_yuv8_rows<1, true>)
+                 : (c.plane ? filter_yuv8_rows<2, false> : filter_yuv8_rows<1, false>);
   Pool::run(rows, fn, &job);
 }
 
@@ -915,17 +862,9 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
                      fixed(ey * by * ry)};
     }
     Pool::Fn rows = copy_rows;
-    if (s.f.kind == Kind::kYuv8 && d.f.kind == Kind::kYuv8) {
-      const bool same = sp.pixel_format == dp.pixel_format;
-      if (sbase != dbase) {
-        copy_or_scale_yuv8(c, y1 - c.y0, transform & kTurn, same);
-        continue;
-      }
-      if (same) rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
-    } else if (s.f.kind == Kind::kRgb32 && d.f.kind == Kind::kRgb32 &&
-               sp.pixel_format == dp.pixel_format && !over && sbase != dbase) {
-      copy_or_scale_rgb32(c, y1 - c.y0, transform & kTurn);
-      continue;
+    if (s.f.kind == Kind::kYuv8 && sp.pixel_format == dp.pixel_format) {
+      if (sbase != dbase && try_copy_or_filter_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
+      rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
     }
     Pool::run(y1 - c.y0, rows, &c);
   }

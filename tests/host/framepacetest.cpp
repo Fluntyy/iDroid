@@ -176,7 +176,7 @@ int main() {
     check(s.pace.budget_ns() == kMs, "invalid timing order ignored");
     for (int i = 0; i < 3; ++i) {
       const auto target = s.issue() + k60 / 4;
-      s.pace.shown(s.swap, target, kLead + 3 * kMs, kMs, true, -1);
+      s.pace.shown(s.swap, target, kLead + 3 * kMs, kMs, true, -int64_t(kMs) - 1);
     }
     check(s.pace.later() == 1, "timeline deadlines also report sustained pressure");
   }
@@ -187,7 +187,7 @@ int main() {
     uint64_t targets[6];
     for (auto& t : targets) t = s.issue() + k120 / 4;
     for (unsigned i = 0; i < 6; ++i)
-      s.pace.shown(i + 1, targets[i], kLead + k120 / 2, k120 / 8, true, -1);
+      s.pace.shown(i + 1, targets[i], kLead + k120 / 2, k120 / 8, true, -int64_t(k120 / 8) - 1);
     check(s.pace.later() == 1, "in-flight feedback cannot force a second step");
     s.beat += 4 * k120;
     s.issue();
@@ -197,11 +197,12 @@ int main() {
     Stream s(k60);
     for (int i = 0; i < 9; ++i) {
       const auto glass = s.issue() + k60 / 4;
-      s.pace.shown(s.swap, glass, kLead + k60 / 2, k60 / 8, true, i % 4 ? kMs : -1);
+      s.pace.shown(s.swap, glass, kLead + k60 / 2, k60 / 8, true,
+                   i % 4 ? int64_t(kMs) : -int64_t(k60 / 8) - 1);
     }
     check(!s.pace.later(), "misses outside the last six frames expire");
     const auto glass = s.issue() + k60 / 4;
-    s.pace.shown(s.swap, glass, kLead + k60 / 2, k60 / 8, true, -1);
+    s.pace.shown(s.swap, glass, kLead + k60 / 2, k60 / 8, true, -int64_t(k60 / 8) - 1);
     check(s.pace.later() == 1, "three nonconsecutive misses in six frames raise depth");
   }
   {
@@ -282,6 +283,28 @@ int main() {
           "expired GPU-window miss does not inflate gpu_lead on later step-up");
   }
   {
+    // An unreported (glass == 0) swap leaves last_ behind by a refresh, so the
+    // following cascaded miss must not bypass the cascade filter and inflate gpu_lead.
+    Stream s(k120);
+    for (int i = 0; i < 8; ++i) s.frame(k120 / 2, 2 * kMs);
+    s.frame(k120 / 2, 18 * kMs, 1);  // miss 1: GPU finished past target (not GPU-window)
+    s.issue();                       // swap with missing / glass == 0 feedback
+    s.pace.shown(s.swap, 0, 0, 0);
+    s.frame(k120 / 2, 7 * kMs, 1);   // miss 2: cascaded behind unreported swap, GPU inside window
+    s.frame(k120 / 2, 2 * kMs, 1);   // miss 3: triggers step-up
+    check(s.pace.later() == 1 && !s.pace.gpu_lead_ns(),
+          "unreported swap before a cascaded miss does not inflate gpu_lead");
+  }
+  {
+    // A miss sent only ~1 ms before SurfaceFlinger's latch can miss latch due to
+    // socket/Binder IPC jitter rather than GPU readiness, so it must not inflate gpu_lead.
+    Stream s(k120);
+    for (int i = 0; i < 8; ++i) s.frame(k120 / 2, 2 * kMs);
+    for (int i = 0; i < 3; ++i) s.frame(kMs, 5 * kMs, 1);
+    check(s.pace.later() == 1 && !s.pace.gpu_lead_ns(),
+          "near-latch CPU/IPC miss does not inflate gpu_lead");
+  }
+  {
     // 120 Hz direct-AHB (latch-unsignaled) stream like Twitter/X: 10 ms latch lead,
     // 11 ms GPU transit, CPU submits 2.5 ms after SwapEnd. Keep transit < age on
     // every frame so samples populate budget_, verify back-to-back beats hold depth
@@ -310,6 +333,86 @@ int main() {
     beat += k120;  // 2-refresh beat gap allows collision-free step-down
     push(11 * kMs, 0);
     check(pace.later() == 1, "120 Hz latch-unsignaled stream recovers back to kept=1");
+  }
+  {
+    // 120 Hz latch-unsignaled stream with --adaptive-phase (Android timeline slack):
+    // Choreographer deadline is 12 ms before glass (2 ms earlier than latch). GPU
+    // readiness finishes after deadline/latch (raw slack < 0) while CPU send beats
+    // deadline (due - sent > 0) and frames hit glass on time.
+    FramePace pace;
+    uint64_t beat = 1000000000ull;
+    uint32_t swap = 0;
+    constexpr uint64_t kDueLead = 12 * kMs;
+    auto push = [&](uint64_t send_delay, uint64_t transit, unsigned late) {
+      beat += k120;
+      const uint64_t asked = beat + 15 * kMs;
+      const uint64_t target = pace.not_before(++swap, asked, beat, kLead, k120) + k120 / 4;
+      const uint64_t sent = beat + send_delay;
+      const uint64_t glass = target + late * k120;
+      const uint64_t ready = sent + transit;
+      const int64_t due = int64_t(target - kDueLead);
+      int64_t slack = due - int64_t(ready);
+      if (late && slack > 0) slack = 0;
+      pace.returned(swap, sent + 200000ull);
+      pace.shown(swap, glass, glass - sent, transit, true, slack);
+    };
+    for (int i = 0; i < 8; ++i) push(2 * kMs, 11 * kMs, 0);
+    check(!pace.later(), "adaptive-phase latch-unsignaled GPU after deadline does not phantom step-up");
+    for (int i = 0; i < 6; ++i) push(2 * kMs, 20 * kMs, 1);
+    check(pace.later() == 2, "adaptive-phase heavy GPU burst still steps up");
+    for (int i = 0; i < 48; ++i) push(2 * kMs, 11 * kMs, 0);
+    beat += k120;
+    push(2 * kMs, 11 * kMs, 0);
+    check(pace.later() == 1, "adaptive-phase latch-unsignaled stream recovers despite low raw slack");
+  }
+  {
+    // Isolated --adaptive-phase CPU deadline check: light 2 ms GPU transit leaves
+    // plenty of cpu_room and gpu_room, so only eff_slack < 0 (send past Android's
+    // earlier 12 ms deadline) can step depth up; unsampled raw slack < 0 also fires.
+    FramePace pace;
+    uint64_t beat = 1000000000ull;
+    uint32_t swap = 0;
+    constexpr uint64_t kDueLead = 12 * kMs;
+    auto push = [&](uint64_t send_delay, uint64_t transit) {
+      beat += k120;
+      const uint64_t asked = beat + 15 * kMs;
+      const uint64_t target = pace.not_before(++swap, asked, beat, kLead, k120) + k120 / 4;
+      const uint64_t sent = beat + send_delay;
+      const int64_t slack = int64_t(target - kDueLead) - int64_t(sent + transit);
+      pace.returned(swap, sent + 200000ull);
+      pace.shown(swap, target, transit ? target - sent : 0, transit, true, slack);
+    };
+    for (int i = 0; i < 8; ++i) push(2 * kMs, 2 * kMs);
+    check(!pace.later(), "light adaptive-phase stream stays at kept=0");
+    // send_delay=3.5 ms -> target-sent=11.5 ms: cpu_room=+1.5 ms, gpu_room=+9.5 ms, eff_slack=-0.5 ms.
+    for (int i = 0; i < 3; ++i) push(3500000ull, 2 * kMs);
+    check(pace.later() == 1, "adaptive-phase CPU send missing Android deadline steps up in isolation");
+    // Unsampled (transit=0) negative raw slack also steps up.
+    for (int i = 0; i < 3; ++i) push(13 * kMs, 0);
+    check(pace.later() == 2, "adaptive-phase unsampled raw slack fallback still steps up");
+  }
+  {
+    // Non-latch-unsignaled (CLIENT) stream with --adaptive-phase: late frames learn
+    // gpu_lead and hold depth across a gap even when eff_slack has ample headroom.
+    Stream s(k120);
+    constexpr uint64_t kDueLead = 12 * kMs;
+    auto push = [&](uint64_t transit, unsigned late) {
+      const uint64_t target = s.issue() + k120 / 4;
+      const uint64_t sent = s.beat + k120 / 2;
+      const uint64_t glass = target + late * k120;
+      int64_t slack = int64_t(target - kDueLead) - int64_t(sent + transit);
+      if (late && slack > 0) slack = 0;
+      s.pace.returned(s.swap, sent + transit);
+      s.pace.shown(s.swap, glass, glass - sent, transit, true, slack);
+    };
+    for (int i = 0; i < 8; ++i) push(2 * kMs, 0);
+    for (int i = 0; i < 3; ++i) push(7 * kMs, 1);
+    check(s.pace.later() == 1 && s.pace.gpu_lead_ns() >= 7 * kMs,
+          "adaptive-phase CLIENT stream learns gpu_lead from late frames");
+    for (int i = 0; i < 32; ++i) push(7 * kMs, 0);
+    s.beat += k120;
+    push(7 * kMs, 0);
+    check(s.pace.later() == 1, "adaptive-phase CLIENT stream holds depth across a beat gap");
   }
 
   // Closed loop: if only W of lead is needed, the spare time is L-W.

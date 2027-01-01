@@ -37,6 +37,7 @@ class FramePace {
         --later_;
       clear_votes();
       for (auto& f : pending_) f = {};
+      last_seq_ = issued_;
     } else if (later_ && spare_ >= 16) {
       // Only step down when the earlier target clears the previous swap's
       // target by at least 3/4 refresh (e.g. a skipped beat). Sending two
@@ -49,7 +50,7 @@ class FramePace {
       }
     }
     given_ = given;
-    pending_[swap % kSlots] = {swap, later_, asked, given, lead, 0};
+    pending_[swap % kSlots] = {swap, later_, ++issued_, asked, given, lead, 0};
     const uint64_t target = asked + later_ * period;
     last_target_ = target;
     return target > period / 4 ? target - period / 4 : 0;
@@ -73,7 +74,9 @@ class FramePace {
     slot = {};
     if (!glass || glass <= last_ || glass < f.given || glass - f.given > 16 * period_) return;
     const uint64_t prev_glass = last_;
+    const uint64_t prev_seq = last_seq_;
     last_ = glass;
+    last_seq_ = f.seq;
     const bool sent = age && age <= glass - f.given;
     const uint64_t max_transit = std::max(2 * period_, kWayNs);
     const bool sample = sent && transit && transit < age && transit <= max_transit;
@@ -111,14 +114,18 @@ class FramePace {
       const int64_t sent_ns = int64_t(glass - age);
       const int64_t cpu_room = target - int64_t(f.lead) - sent_ns;
       const int64_t actual_ready = sent_ns + int64_t(transit);
+      const int64_t cpu_margin = std::max<int64_t>(reserve, 2000000);
       if (!late) {
         const uint64_t margin = age - transit;
         if (margin < gpu_lead_) gpu_lead_ = margin;
-      } else if (prev_glass + period_ / 2 < static_cast<uint64_t>(target) &&
-                 cpu_room >= reserve &&
+      } else if (f.seq == prev_seq + 1 &&
+                 prev_glass + period_ / 2 < static_cast<uint64_t>(target) &&
+                 cpu_room >= cpu_margin &&
                  actual_ready > target - int64_t(f.lead) && actual_ready < target) {
-        // A GPU-window miss proves the display needed more than (target - actual_ready)
-        // before glass; tie each bound to its vote slot so expired misses cannot inflate gpu_lead_.
+        // A non-cascaded GPU-window miss (with no unreported swap since last_
+        // and enough CPU margin to rule out IPC/Binder jitter past latch) proves
+        // the display needed more than (target - actual_ready) before glass; tie
+        // each bound to its vote slot so expired misses cannot inflate gpu_lead_.
         gpu_need = std::min<uint64_t>(static_cast<uint64_t>(target - actual_ready) + reserve, f.lead);
       }
     }
@@ -136,9 +143,14 @@ class FramePace {
     }
     // A late presentation is direct evidence. Predict marginal misses
     // only with recent delivery samples. Do not count an uncertain reply.
-    const bool miss = late || (estimate && room < 0) || (has_slack && slack < 0);
+    // Android's slack is min(deadline, latch) - ready, where ready includes
+    // GPU acquire-fence time (transit = ready - sent). Add transit back on
+    // valid samples so Android's deadline checks CPU send time while gpu_room
+    // checks GPU readiness against the learned display deadline.
+    const int64_t eff_slack = sample ? slack + int64_t(transit) : slack;
+    const bool miss = late || (estimate && room < 0) || (has_slack && eff_slack < 0);
     const bool spare = (estimate || reply) && room >= period + reserve &&
-                       (!has_slack || slack >= period + reserve);
+                       (!has_slack || eff_slack >= period + reserve);
     votes_ = ((votes_ << 1) | unsigned(miss)) & 0x3fu;
     gpu_miss_needs_[vote_slot_] = gpu_need;
     vote_slot_ = (vote_slot_ + 1) % kVotes;
@@ -164,13 +176,14 @@ class FramePace {
   }
   struct Pending {
     uint32_t swap, kept;
-    uint64_t asked, given, lead, reply;
+    uint64_t seq, asked, given, lead, reply;
   };
   static constexpr unsigned kSlots = 32, kWindow = 32, kVotes = 6;
   Pending pending_[kSlots]{};
   uint64_t samples_[kWindow]{};
   uint64_t gpu_miss_needs_[kVotes]{};
   uint64_t period_ = 0, given_ = 0, last_ = 0, last_target_ = 0, budget_ = 0, gpu_lead_ = 0;
+  uint64_t issued_ = 0, last_seq_ = 0;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_slot_ = 0;
   uint32_t later_ = 0, votes_ = 0, spare_ = 0;
 };

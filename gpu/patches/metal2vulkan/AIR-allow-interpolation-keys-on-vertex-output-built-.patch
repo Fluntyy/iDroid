@@ -20,7 +20,6 @@ Upstream-Status: Pending
  1 file changed, 7 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
-index 11ca3d9..2cfeb05 100644
 --- a/crates/metal2vulkan-air/src/abi/args.rs
 +++ b/crates/metal2vulkan-air/src/abi/args.rs
 @@ -1147,12 +1147,16 @@ impl<'m> Cx<'m, '_> {

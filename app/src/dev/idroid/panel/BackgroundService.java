@@ -115,7 +115,7 @@ public class BackgroundService extends Service {
         BackgroundService s = running;
         if (s == null) return;
         if (!audioWanted(s)) s.endAudio();
-        else if (s.audio != null) s.audio.reconnect();
+        else if (s.audio != null) { s.audio.reportAudioEq(); s.audio.reconnect(); }
         s.show();  // the service's type follows the setting
     }
 
@@ -250,14 +250,14 @@ public class BackgroundService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         // Settings has its own task. Removing it must never end the guest.
         if (rootIntent == null || !new android.content.ComponentName(this, MainActivity.class)
-                .equals(rootIntent.getComponent()) || Device.current(this) != Device.PHONE
+                .equals(rootIntent.getComponent()) || !Device.current(this).iphone()
                 || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
         int removed = Kernel.generation();
         Context app = getApplicationContext();
         new Thread(() -> {
             synchronized (Kernel.class) {
                 if (running != this || Kernel.generation() != removed
-                        || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
+                        || !Device.current(app).iphone() || DownloadService.running() || Installer.busy()
                         || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
                 // The callback can arrive after the user already reopened the panel.
                 try {
@@ -271,7 +271,7 @@ public class BackgroundService extends Service {
                 }
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.
                 if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
-                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
+                if (new InstallJobs(Device.current(app).home(app)).guestBusy()) return;
                 Kernel.restart(app);  // stops and waits for disconnect, the next launch boots
             }
         }, "removed-panel").start();

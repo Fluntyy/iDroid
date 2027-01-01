@@ -4,9 +4,12 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -14,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -88,14 +92,14 @@ int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[8][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[16][0x10000 / sizeof(uint32_t)];
   static unsigned used;
   static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
   if (size == sizeof frame_info_queue) {
     *addr = reinterpret_cast<uint64_t>(frame_info_queue);
     return 0;
   }
-  if (size != sizeof queues[0] || used == 8) return 1;
+  if (size != sizeof queues[0] || used == 16) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -116,19 +120,23 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }  // namespace trap
 
 static bool g_test_mac = false;
+static bool g_test_vision = false;
 static bool g_test_tv = false;
 static bool g_test_homeview = false;
 
 static identity::Identity g_test_identity;
 static bool g_test_model_overridden = false;
+static bool g_test_older = false;
 
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool vision() { return g_test_vision; }
 bool homeview() { return g_test_homeview; }
 bool tv() { return g_test_tv || homeview(); }
 bool phone() { return !g_test_mac && !tv(); }
 bool ios() { return !g_test_mac && !tv(); }
+bool older() { return g_test_older; }
 bool model_overridden() { return g_test_model_overridden; }
 const Identity& get() { return g_test_identity; }
 }  // namespace identity
@@ -272,7 +280,8 @@ bool color_matrix(const float m[9], uint64_t generation) {
 }
 }  // namespace gpu
 
-static int g_changed_calls = 0;
+static int g_changed_calls = 0;       // the panel link's own pictures
+static int g_host_changed_calls = 0;  // changed(true)
 
 static struct {
   int img_calls = 0;
@@ -296,7 +305,12 @@ void gamepad_motor(unsigned, uint32_t) {}
 void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
-void power(bool) {}
+static int g_hostlink_power_calls = 0;
+static bool g_hostlink_last_power = true;
+void power(bool on) {
+  ++g_hostlink_power_calls;
+  g_hostlink_last_power = on;
+}
 void brightness(uint32_t) {}
 static int g_hostlink_color_calls = 0;
 static float g_hostlink_last_color[9] = {};
@@ -327,8 +341,14 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_front_lock = lock;
   g_front_unlock = unlock;
 }
+void share_scanout(bool (*lock)(Picture*), void (*unlock)()) { set_scanout(lock, unlock); }
 static void (*g_changed_hook)() = nullptr;
-void changed(bool) {
+void changed(bool shown_by_host) {
+  // The GPU host's picture, or that the link's clients dropped its last one for that: no picture of the link's.
+  if (shown_by_host) {
+    ++g_host_changed_calls;
+    return;
+  }
   ++g_changed_calls;
   if (g_changed_hook) g_changed_hook();
 }
@@ -372,6 +392,7 @@ static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 static uint8_t g_fake_desktop_xr10[64 * 64 * 5];
 
 namespace iosurface {
+uint64_t event_name(uint32_t id) { return id == 18 ? 8 : 0; }
 static int desktop_refs = 0;
 static bool fail_next_desktop_hold = false;
 static std::vector<uint8_t> g_reply{0x11, 0x22, 0x33, 0x44};
@@ -490,6 +511,10 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x3000 && name < 0x3100) {
     if (data) *data = gpu::kEventPortTag | (name - 0x3000);
     return mig::Kobj::kIoConnect;
+  }
+  if (name == 0x3212) {
+    if (data) *data = 18;
+    return mig::Kobj::kIoSurface;
   }
   if (name >= 0x4000) {
     if (data) *data = name - 0x4000;
@@ -894,6 +919,14 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
   expect("side buttons preserve a drag, ignore unknown bits and release on unplug", mouse_masks({25, 17, 1, 0}), 1);
 
+  // For iOS 18 a move is in 16.16: one that does not fit ends at the limit.
+  g_test_older = true;
+  const uint32_t* far = mouse + 3 + mouse[2] / 4;
+  hostlink::deliver_input({.kind = Input::kMouse, .slot = 1, .source = -1, .motion = {1e6f, -1e6f}});
+  expect("iOS 18 mouse's x at its limit", far[1 + 28 / 4 + 4], 0x7fffffff);
+  expect("iOS 18 mouse's y at its limit", far[1 + 28 / 4 + 5], 0x80000000);
+  g_test_older = false;
+
   // A stalled reader: the mouse's own reports (a boot mouse's, no connection's) and the host
   // pointer's (kPointer) wait in the same slot. Past the burst the mouse's release must not
   // merge into the pointer's report, nor the pointer's into the mouse's (submit_report).
@@ -936,6 +969,46 @@ static void test_trackpad_scroll(const uint32_t* pointer) {
   expect("the pointer's report behind it arrives as its own", pen_hover, 1);
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
   hostlink::deliver_input({.kind = Input::kDisconnected, .source = 5});
+}
+
+// iOS 18 reads a report as one header and then the events' data, with 16.16 numbers.
+static void test_ios18_reports(const uint32_t* touch, const uint32_t* pointer) {
+  using Input = hostlink::Input;
+  auto send = [](Input::Kind kind, uint32_t phase, uint64_t time_ns) {
+    hostlink::deliver_input({.kind = kind, .source = kind == Input::kTouch ? 1 : 2, .a = 0, .b = phase,
+                             .x = .5f, .y = .25f, .time_ns = time_ns});
+  };
+  constexpr uint32_t kHeader = 28, kTouchData = 104, kPointerData = 32, kButtonData = 32;
+  g_test_older = true;
+  const uint32_t* e = touch + 3 + touch[2] / 4;
+  uint32_t tail = touch[2];
+  send(Input::kTouch, 0, 0);
+  expect("iOS 18 touch report's size", e[0], kHeader + 2 * kTouchData);
+  expect("iOS 18 touch report fills its entry", touch[2] - tail, 4 + kHeader + 2 * kTouchData);
+  expect("iOS 18 touch report counts both events", e[1 + 6], 2);
+  const uint32_t* hand = e + 1 + kHeader / 4;
+  const uint32_t* finger = hand + kTouchData / 4;
+  expect("iOS 18 hand's data size", hand[0], kTouchData);
+  expect("iOS 18 finger follows the hand", finger[0], kTouchData);
+  expect("iOS 18 finger is a digitizer event", finger[1], 11);
+  expect("iOS 18 finger x", finger[4], 0x8000);
+  expect("iOS 18 finger y", finger[5], 0x4000);
+  expect("iOS 18 finger index", finger[7], 1);
+  expect("iOS 18 finger identity", finger[9], 2);
+  expect("iOS 18 finger orientation type", finger[16], 2);
+  expect("iOS 18 finger quality", finger[17], 0x10000);
+  expect("iOS 18 finger major radius", finger[20], 5 << 16);
+  send(Input::kTouch, 2, 0);
+
+  // A tap of the trackpad presses the button as it ends: the pointer and its button child.
+  e = pointer + 3 + pointer[2] / 4;
+  send(Input::kTrackpad, 0, 9'000'000'000);
+  send(Input::kTrackpad, 2, 9'050'000'000);
+  expect("iOS 18 click report's size", e[0], kHeader + kPointerData + kButtonData);
+  expect("iOS 18 pointer's data size", e[1 + kHeader / 4], kPointerData);
+  expect("iOS 18 pointer's button mask", e[1 + kHeader / 4 + 7], 1);
+  expect("iOS 18 button follows the pointer", e[1 + (kHeader + kPointerData) / 4 + 1], 2);
+  g_test_older = false;
 }
 
 static void test_touch_startup() {
@@ -995,6 +1068,22 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+  const uint32_t before_hover = touch[2];
+  send(Input::kTouch, 3, 0, 4);
+  expect("iOS ignores hover from a new source", touch[2], before_hover);
+  g_test_vision = true;
+  send(Input::kTouch, 3, 0, 4);
+  const uint32_t hovered = touch[2];
+  expect("visionOS reports range with no contact", hovered != before_hover, 1);
+  send(Input::kTouch, 3, 0, 2);
+  expect("hover creates no active touch", touch[2], hovered);
+  send(Input::kTouch, 3, 0, 0);
+  const uint32_t pressed = touch[2];
+  send(Input::kTouch, 4, 0, 4);
+  expect("hover cannot steal a held finger", touch[2], pressed);
+  send(Input::kTouch, 3, 0, 2);
+  expect("original source releases after hover", pressed != hovered && touch[2] != pressed, 1);
+  g_test_vision = false;
   test_trackpad_scroll(pointer);
 
   const uint32_t saved = g_log_mask;
@@ -1006,6 +1095,7 @@ static void test_touch_startup() {
            commpage::time_reads, trace ? 4 : 3);
   }
   g_log_mask = saved;
+  test_ios18_reports(touch, pointer);
 }
 
 // A request that answers with one port: what it names.
@@ -2105,6 +2195,159 @@ static void test_package_exchange_eof() {
   }
 }
 
+static volatile sig_atomic_t g_pkg_alarms;
+static void on_pkg_alarm(int) { g_pkg_alarms = g_pkg_alarms + 1; }
+
+static void test_package_exchange_deadline() {
+  using namespace iokit_package;
+  std::vector<uint64_t> oscal;
+  std::vector<uint8_t> obytes;
+  struct sigaction prev{}, sa{};
+  sa.sa_handler = on_pkg_alarm;
+  if (sigaction(SIGALRM, &sa, &prev) != 0) {
+    expect("package deadline sigaction", -1, 0);
+    return;
+  }
+
+  auto set_alarm = [](int ms) {
+    itimerval it{};
+    it.it_value.tv_usec = ms * 1000;
+    it.it_interval.tv_usec = ms * 1000;
+    setitimer(ITIMER_REAL, &it, nullptr);
+  };
+
+  // 1. Fragmented answer header + payload survives repeated EINTR.
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    const Answer hdr = {kMagic, 0, 0, 4};
+    const uint8_t payload[4] = {'o', 'k', '!', '!'};
+    uint8_t wire[sizeof hdr + sizeof payload];
+    memcpy(wire, &hdr, sizeof hdr);
+    memcpy(wire + sizeof hdr, payload, sizeof payload);
+    std::thread sender([&] {
+      for (size_t i = 0; i < sizeof wire; i += 2) {
+        usleep(15000);
+        ssize_t w = send(sv[1], wire + i, 2, 0);
+        (void)w;
+      }
+    });
+    g_pkg_alarms = 0;
+    set_alarm(10);
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 4, &oscal, &obytes, &broken, 1500);
+    set_alarm(0);
+    sender.join();
+    expect("package fragmented exchange survives EINTR",
+           ret == 0 && !broken && obytes.size() == 4 && memcmp(obytes.data(), payload, 4) == 0 && g_pkg_alarms > 0 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  // 2. Repeated EINTR on silent peer still returns kTimeout within the shared budget.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool finished = false;
+    std::thread watchdog([&] {
+      std::unique_lock<std::mutex> lock(mu);
+      if (!cv.wait_for(lock, std::chrono::milliseconds(800), [&] { return finished; }))
+        shutdown(sv[1], SHUT_RDWR);
+    });
+    g_pkg_alarms = 0;
+    const int64_t t0 = monotonic_us();
+    set_alarm(10);
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 200);
+    set_alarm(0);
+    const int64_t elapsed_ms = (monotonic_us() - t0) / 1000;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      finished = true;
+    }
+    cv.notify_one();
+    watchdog.join();
+    expect("package EINTR silence honors deadline",
+           ret == kTimeout && broken && g_pkg_alarms > 0 && elapsed_ms >= 150 && elapsed_ms < 800 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  // 3. Partial answer read followed by silence recomputes remaining timeout.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool finished = false;
+    std::thread watchdog([&] {
+      std::unique_lock<std::mutex> lock(mu);
+      if (!cv.wait_for(lock, std::chrono::milliseconds(800), [&] { return finished; }))
+        shutdown(sv[1], SHUT_RDWR);
+    });
+    std::thread trickle([&] {
+      usleep(140000);
+      uint8_t byte = 'I';
+      ssize_t w = send(sv[1], &byte, 1, 0);
+      (void)w;
+    });
+    const int64_t t0 = monotonic_us();
+    bool broken = false;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 260);
+    const int64_t elapsed_ms = (monotonic_us() - t0) / 1000;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      finished = true;
+    }
+    cv.notify_one();
+    watchdog.join();
+    trickle.join();
+    expect("package trickle read honors deadline",
+           ret == kTimeout && broken && elapsed_ms >= 220 && elapsed_ms < 350 ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  // 4. Socket timeouts are restored after exchange() so reused connections keep their limits.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    const timeval orig{0, 350000};
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &orig, sizeof orig);
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &orig, sizeof orig);
+    // Read back the kernel-rounded values (Linux rounds timeouts up to jiffies).
+    timeval expected_snd{}, expected_rcv{};
+    socklen_t len_snd = sizeof expected_snd, len_rcv = sizeof expected_rcv;
+    const bool ok_orig_snd = getsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &expected_snd, &len_snd) == 0;
+    const bool ok_orig_rcv = getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &expected_rcv, &len_rcv) == 0;
+    const Answer hdr = {kMagic, 0, 0, 0};
+    std::thread responder([&] {
+      usleep(120000);
+      ssize_t w = send(sv[1], &hdr, sizeof hdr, 0);
+      (void)w;
+      usleep(220000);
+      w = send(sv[1], &hdr, sizeof hdr, 0);
+      (void)w;
+    });
+    bool broken = false;
+    const int32_t ret1 = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 200);
+    timeval after_snd{}, after_rcv{};
+    len_snd = sizeof after_snd;
+    len_rcv = sizeof after_rcv;
+    const bool ok_snd = getsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &after_snd, &len_snd) == 0;
+    const bool ok_rcv = getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &after_rcv, &len_rcv) == 0;
+    const int32_t ret2 = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken, 1000);
+    responder.join();
+    expect("package exchange restores socket timeouts on reuse",
+           ret1 == 0 && ok_orig_snd && ok_orig_rcv && ok_snd && ok_rcv &&
+                   after_snd.tv_sec == expected_snd.tv_sec && after_snd.tv_usec == expected_snd.tv_usec &&
+                   after_rcv.tv_sec == expected_rcv.tv_sec && after_rcv.tv_usec == expected_rcv.tv_usec &&
+                   ret2 == 0 && !broken
+               ? 1
+               : 0,
+           1);
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  sigaction(SIGALRM, &prev, nullptr);
+}
+
 static void test_package_service(const char* root) {
   constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
   std::string match, type0, type7;
@@ -2923,6 +3166,30 @@ static void test_apfs_space_info() {
   expect("APFS space info has the Data volume",
          ool.find("<key>disk1s2</key>") != std::string::npos && ool.find("<key>fs_used</key>") != std::string::npos, 1);
   expect("APFS other selectors unsupported", call(9, &ool) != 0, 1);
+
+  // The iSC container has its disk's 512 MB, all free, not the host's storage.
+  std::string isc;
+  for (uint64_t c = node; c != ~0ull && isc.empty(); c = ask_port(2802, mig::Kobj::kIoIterator, iter)) {
+    const uint64_t other = ask_port(2862, mig::Kobj::kIoObject, c, type);
+    std::string req, reply;
+    put32(req, 8);
+    req.append(32, '\0');
+    if (other != ~0ull &&
+        ask(2872, static_cast<uint32_t>(other), req, nullptr, mig::Kobj::kIoConnect, nullptr, &reply) == 0 &&
+        reply.find("<key>disk2</key>") != std::string::npos)
+      isc = reply;
+  }
+  auto number = [&](const char* key) -> uint64_t {
+    size_t at = isc.find(std::string("<key>") + key + "</key>");
+    if (at == std::string::npos || (at = isc.find("<integer", at)) == std::string::npos ||
+        (at = isc.find('>', at)) == std::string::npos)
+      return ~0ull;
+    return strtoull(isc.c_str() + at + 1, nullptr, 0);
+  };
+  expect("iSC container's size", number("size") == uint64_t{512} << 20, 1);
+  expect("iSC container's free space", number("free") == uint64_t{512} << 20, 1);
+  expect("iSC container's used space", number("used") == 0, 1);
+  expect("iSC volume's size", number("fs_size") == uint64_t{512} << 20, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
@@ -3074,7 +3341,256 @@ static void test_user_volume() {
   g_test_homeview = false;
 }
 
+static int run_apple_tv_subtest(const char* tv_root_dir, bool is_homeview) {
+  auto b64_decode = [](const std::string& in) -> std::vector<uint8_t> {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::vector<uint8_t> out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+      if (c == '=') break;
+      int8_t v = kDec[c];
+      if (v < 0) continue;
+      acc = (acc << 6) | static_cast<uint32_t>(v);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+      }
+    }
+    return out;
+  };
+  auto find_open = [](const char* cls) -> uint64_t {
+    std::string match, type;
+    std::string xml = std::string("<dict><key>IOProviderClass</key><string>") + cls + "</string></dict>";
+    putCStr(match, xml.c_str());
+    put32(type, 0);
+    uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+    uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+    if (node == ~0ull) return ~0ull;
+    return ask_port(2862, mig::Kobj::kIoObject, node, type);
+  };
+  auto call_var_out = [](uint64_t conn, uint32_t selector, std::string* ool) {
+    std::string req;
+    put32(req, selector);
+    put32(req, 0);
+    put32(req, 0);
+    put64(req, 0);
+    put64(req, 0);
+    put32(req, 0);
+    put32(req, 0);
+    return ask(2872, static_cast<uint32_t>(conn), req, nullptr, mig::Kobj::kIoConnect, nullptr, ool);
+  };
+  auto read_scalar0 = [](const mig::ReplySpec& r) -> uint64_t {
+    if (r.payload.size() < 4) return ~0ull;
+    uint32_t inband_len = 0;
+    memcpy(&inband_len, r.payload.data(), 4);
+    size_t off = 4 + ((size_t{inband_len} + 3) & ~size_t{3});
+    if (off + 4 + 8 > r.payload.size()) return ~0ull;
+    uint32_t sc_cnt = 0;
+    memcpy(&sc_cnt, r.payload.data() + off, 4);
+    if (sc_cnt < 1) return ~0ull;
+    uint64_t val = 0;
+    memcpy(&val, r.payload.data() + off + 4, 8);
+    return val;
+  };
+  auto read_inband = [](const mig::ReplySpec& r) -> std::vector<uint8_t> {
+    if (r.payload.size() < 4) return {};
+    uint32_t len = 0;
+    memcpy(&len, r.payload.data(), 4);
+    if (4 + len > r.payload.size()) return {};
+    return std::vector<uint8_t>(r.payload.begin() + 4, r.payload.begin() + 4 + len);
+  };
+
+  int cf = 0;
+  auto chk = [&](const char* what, bool ok) {
+    if (!ok) { printf("FAIL %s\n", what); fflush(stdout); ++cf; }
+  };
+
+  g_test_tv = !is_homeview;
+  g_test_homeview = is_homeview;
+  g_test_identity.panel_width = is_homeview ? 1088 : 3840;
+  g_test_identity.panel_height = is_homeview ? 1088 : 2160;
+  g_test_identity.panel_ppi = is_homeview ? 144 : 160;
+  hostlink::g_refresh_hz = 60;
+  shm::init();
+  iokit::init();
+  iokit::init_panel_power();
+  path::set_root(tv_root_dir);
+
+  uint64_t fb_conn = find_open("IOMobileFramebufferShim");
+  uint64_t ctrl_conn = find_open("IOAVController");
+  uint64_t svc_conn = find_open("IOAVService");
+  uint64_t vid_conn = find_open("IOAVVideoInterface");
+  chk(is_homeview ? "homeview open services" : "tv open services",
+      fb_conn != ~0ull && ctrl_conn != ~0ull && svc_conn != ~0ull && vid_conn != ~0ull);
+
+  if (!is_homeview) {
+    std::string attrs_xml;
+    chk("tv IOAVVideoInterface selector 13", call_var_out(vid_conn, 13, &attrs_xml) == 0);
+    chk("tv DisplayAttributes XML contains SupportsPQEOTF",
+        attrs_xml.find("<key>SupportsPQEOTF</key>") != std::string::npos);
+
+    auto fetch_edid = [&](int hz) -> std::vector<uint8_t> {
+      hostlink::g_refresh_hz = hz;
+      std::string edid_xml;
+      chk("tv IOAVService selector 26", call_var_out(svc_conn, 26, &edid_xml) == 0);
+      auto bpos = edid_xml.find("<data>");
+      auto epos = edid_xml.find("</data>");
+      chk("tv EDID wrapped in <data>", bpos != std::string::npos && epos != std::string::npos);
+      if (bpos == std::string::npos || epos == std::string::npos) return {};
+      return b64_decode(edid_xml.substr(bpos + 6, epos - (bpos + 6)));
+    };
+    auto edid_block_sum = [](const std::vector<uint8_t>& edid, size_t off) -> uint8_t {
+      uint8_t s = 0;
+      for (size_t i = 0; i < 128; ++i) s = static_cast<uint8_t>(s + edid[off + i]);
+      return s;
+    };
+
+    auto edid = fetch_edid(60);
+    chk("tv EDID is 256 bytes", edid.size() == 256);
+    if (edid.size() == 256) {
+      chk("tv EDID block 0 checksum", edid_block_sum(edid, 0) == 0);
+      chk("tv EDID block 1 checksum", edid_block_sum(edid, 128) == 0);
+      chk("tv EDID header", edid[0] == 0x00 && edid[1] == 0xFF && edid[7] == 0x00);
+      chk("tv EDID 4K60 marks DTD 1 preferred", (edid[24] & 0x02) != 0 && edid[126] == 1);
+      uint32_t pclk = uint32_t(edid[54]) | (uint32_t(edid[55]) << 8);
+      uint32_t hact = uint32_t(edid[56]) | (uint32_t(edid[58] >> 4) << 8);
+      uint32_t hblk = uint32_t(edid[57]) | (uint32_t(edid[58] & 0x0F) << 8);
+      uint32_t vact = uint32_t(edid[59]) | (uint32_t(edid[61] >> 4) << 8);
+      uint32_t vblk = uint32_t(edid[60]) | (uint32_t(edid[61] & 0x0F) << 8);
+      double hz = (double(pclk) * 10000.0) / (double(hact + hblk) * double(vact + vblk));
+      chk("tv EDID 4K60 DTD decodes to 3840x2160@60",
+          hact == 3840 && vact == 2160 && std::fabs(hz - 60.0) < 0.05);
+      chk("tv EDID CTA single 4K60 SVD VIC 97 (0x61)", edid[132] == 0x41 && edid[133] == 97);
+      bool found_hdr = false;
+      for (size_t i = 132; i + 3 < 128 + edid[130]; ++i) {
+        if (edid[i] == 0xE6 && edid[i + 1] == 0x06) found_hdr = true;
+      }
+      chk("tv EDID contains HDR Static Metadata block", found_hdr);
+    }
+
+    auto check_did_edid = [&](int target_hz, uint8_t want_svd) {
+      auto e = fetch_edid(target_hz);
+      chk("tv high-refresh EDID is 384 bytes", e.size() == 384);
+      if (e.size() != 384) return;
+      chk("tv high-refresh EDID extension count is 2", e[126] == 2);
+      chk("tv high-refresh EDID block 0 checksum", edid_block_sum(e, 0) == 0);
+      chk("tv high-refresh EDID block 1 checksum", edid_block_sum(e, 128) == 0);
+      chk("tv high-refresh EDID block 2 checksum", edid_block_sum(e, 256) == 0);
+      chk("tv high-refresh EDID clears legacy preferred DTD bit", (e[24] & 0x02) == 0);
+      chk("tv high-refresh EDID emits no clamped Block 0 DTD",
+          e[54] == 0 && e[55] == 0 && e[72] == 0 && e[73] == 0 &&
+          e[90] == 0 && e[91] == 0 && e[108] == 0 && e[109] == 0);
+      if (want_svd != 0) {
+        chk("tv high-refresh EDID CTA SVD matches", e[132] == 0x41 && e[133] == want_svd);
+      } else {
+        chk("tv high-refresh EDID omits non-standard CTA SVD", e[132] != 0x41);
+      }
+      bool found_frl = false;
+      for (size_t i = 132; i + 7 < 128 + e[130]; ++i) {
+        if (e[i] == 0x67 && e[i + 1] == 0xD8 && e[i + 2] == 0x5D && e[i + 3] == 0xC4) {
+          found_frl = (e[i + 7] & 0xF0) == 0x60;
+        }
+      }
+      chk("tv high-refresh EDID sets HF-VSDB Max_FRL_Rate", found_frl);
+      const uint8_t* did = e.data() + 256;
+      uint8_t dsum = 0;
+      for (int i = 1; i <= 28; ++i) dsum = static_cast<uint8_t>(dsum + did[i]);
+      chk("tv DisplayID extension header & checksum", did[0] == 0x70 && did[5] == 0x03 && dsum == 0);
+      const uint8_t* t = did + 8;
+      auto rd16 = [](const uint8_t* p) -> uint32_t { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); };
+      uint32_t pclk_raw = uint32_t(t[0]) | (uint32_t(t[1]) << 8) | (uint32_t(t[2]) << 16);
+      uint32_t hact = rd16(t + 4) + 1u;
+      uint32_t hblk = rd16(t + 6) + 1u;
+      uint32_t vact = rd16(t + 12) + 1u;
+      uint32_t vblk = rd16(t + 14) + 1u;
+      double hz = (double(pclk_raw) + 1.0) * 10000.0 / (double(hact + hblk) * double(vact + vblk));
+      chk("tv DisplayID Type I preferred bit set", (t[3] & 0x80) != 0);
+      chk("tv DisplayID decodes to 3840x2160 at requested refresh",
+          hact == 3840 && vact == 2160 && std::fabs(hz - double(target_hz)) < 0.05);
+    };
+    check_did_edid(120, 118);
+    check_did_edid(90, 0);
+    hostlink::g_refresh_hz = 60;
+
+    hostlink::g_hostlink_power_calls = 0;
+    hostlink::g_hostlink_last_power = true;
+    chk("tv IOMFB RequestPowerChange(0)", call_method(fb_conn, 12, {0}, nullptr, 0, 0).ret == 0);
+    chk("tv IOMFB RequestPowerChange(0) blanked host panel",
+        hostlink::g_hostlink_power_calls == 1 && !hostlink::g_hostlink_last_power);
+    auto s25 = call_method(fb_conn, 25, {}, nullptr, 0, 0, 1);
+    chk("tv IOMFB selector 25 stays 1 when blanked", s25.ret == 0 && read_scalar0(s25) == 1);
+    chk("tv IOMFB RequestPowerChange(1)", call_method(fb_conn, 12, {1}, nullptr, 0, 0).ret == 0);
+    chk("tv IOMFB RequestPowerChange(1) unblanked host panel",
+        hostlink::g_hostlink_power_calls == 2 && hostlink::g_hostlink_last_power);
+    chk("tv IOAVController SleepDisplay (10)", call_method(ctrl_conn, 10, {}, nullptr, 0, 0).ret == 0);
+    chk("tv IOAVController WakeDisplay (9)", call_method(ctrl_conn, 9, {}, nullptr, 0, 0).ret == 0);
+    chk("tv IOAVController SetPower (6)", call_method(ctrl_conn, 6, {0}, nullptr, 0, 0).ret == 0);
+    chk("tv IOAVController unknown selector rejected", call_method(ctrl_conn, 99, {}, nullptr, 0, 0).ret != 0);
+
+    auto s57 = call_method(fb_conn, 57, {}, nullptr, 0, 0, 1);
+    chk("tv IOMFB selector 57 -> 4", s57.ret == 0 && read_scalar0(s57) == 4);
+
+    chk("tv SetDigitalOutMode accepts (4, 1)", call_method(fb_conn, 23, {4, 1}, nullptr, 0, 0).ret == 0);
+    chk("tv SetDigitalOutMode rejects timing 2", call_method(fb_conn, 23, {4, 2}, nullptr, 0, 0).ret != 0);
+    chk("tv SetDigitalOutMode rejects color 99", call_method(fb_conn, 23, {99, 1}, nullptr, 0, 0).ret != 0);
+    auto s79 = call_method(fb_conn, 79, {0x41, 0}, nullptr, 0, 12, 0);
+    auto s79_bytes = read_inband(s79);
+    uint32_t cm = 0, tm = 0;
+    if (s79_bytes.size() >= 12) {
+      memcpy(&cm, s79_bytes.data() + 4, 4);
+      memcpy(&tm, s79_bytes.data() + 8, 4);
+    }
+    chk("tv GetDigitalOutMode returns (4, 1)", s79.ret == 0 && cm == 4 && tm == 1);
+  } else {
+    chk("homeview RequestPowerChange(0)", call_method(fb_conn, 12, {0}, nullptr, 0, 0).ret == 0);
+    auto s25 = call_method(fb_conn, 25, {}, nullptr, 0, 0, 1);
+    chk("homeview selector 25 follows panel power (0)", s25.ret == 0 && read_scalar0(s25) == 0);
+    auto s57 = call_method(fb_conn, 57, {}, nullptr, 0, 0, 1);
+    chk("homeview selector 57 does not return Apple TV mode 4", read_scalar0(s57) != 4);
+    auto s79 = call_method(fb_conn, 79, {0x41, 0}, nullptr, 0, 12, 0);
+    auto s79_bytes = read_inband(s79);
+    uint32_t cm = 0, tm = 0;
+    if (s79_bytes.size() >= 12) {
+      memcpy(&cm, s79_bytes.data() + 4, 4);
+      memcpy(&tm, s79_bytes.data() + 8, 4);
+    }
+    chk("homeview selector 79 does not return Apple TV mode", cm == 0 && tm == 0);
+    std::string ool;
+    chk("homeview IOAVVideoInterface selector 13 unsupported", call_var_out(vid_conn, 13, &ool) != 0);
+    chk("homeview IOAVService selector 26 unsupported", call_var_out(svc_conn, 26, &ool) != 0);
+    chk("homeview IOAVController WakeDisplay unsupported",
+        call_method(ctrl_conn, 9, {}, nullptr, 0, 0).ret == static_cast<int32_t>(0xe00002c7));
+    auto s25_after = call_method(fb_conn, 25, {}, nullptr, 0, 0, 1);
+    chk("homeview IOAVController WakeDisplay did not power on panel", read_scalar0(s25_after) == 0);
+  }
+  fflush(stdout);
+  return cf ? 1 : 0;
+}
+
 int main() {
+  if (const char* tv_root = getenv("IOKIT_TV_TEST_ROOT")) {
+    const char* mode = getenv("IOKIT_TV_TEST_MODE");
+    return run_apple_tv_subtest(tv_root, mode && strcmp(mode, "homeview") == 0);
+  }
   test_swap();
   const char* tmp = getenv("TMPDIR");
   if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -3265,15 +3781,29 @@ int main() {
       {"name", Val("Container")}, {"class", Val("IOMedia")},
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(16)}, {"planes", Val(1)},
-      {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
+      {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)},
+                             {"Base", Val(uint64_t{24576} + (512 << 20))}})},
       {"children", Val::arrOf({apfsScheme})},
+  });
+  Val iscMedia = Val::dictOf({
+      {"name", Val("iSCContainer")}, {"class", Val("IOMedia")},
+      {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(46)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"BSD Name", Val("disk0s2")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{512} << 20)},
+                             {"Base", Val(uint64_t{24576})}})},
+      {"children", Val::arrOf({apfs_node("AppleAPFSContainerScheme", 47, Val::dictOf({}), Val::arrOf({
+          apfs_node("AppleAPFSMedia", 48, Val::dictOf({{"BSD Name", Val("disk2")}, {"Whole", Val(true)},
+                                                       {"Size", Val(uint64_t{512} << 20)}}), Val::arrOf({
+              apfs_node("AppleAPFSContainer", 49, Val::dictOf({}), Val::arrOf({
+                  apfs_node("AppleAPFSVolume", 50, Val::dictOf({{"BSD Name", Val("disk2s1")}}),
+                            Val::arrOf({}))}))}))}))})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(15)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0")}, {"Whole", Val(true)}, {"Size", Val(uint64_t{128} << 30)}})},
-      {"children", Val::arrOf({containerMedia})},
+      {"children", Val::arrOf({containerMedia, iscMedia})},
   });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
@@ -3282,7 +3812,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs, hid_node("als", 23, 0xFF00, 0x04)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -3572,6 +4102,20 @@ int main() {
   put32(miss, 16);
   expect("get_property_bytes missing", ask(2812, 1, miss), kIOReturnNoResources);
   {
+    // io_registry_entry_get_property by name (XML): the names of the entry's own properties,
+    // an array XNU makes when asked and lists nowhere. The bytes of it there are not.
+    std::string names, listed;
+    putCStr(names, "IORegistryEntryPropertyKeys");
+    expect("property names", ask(2805, 1, names, nullptr, mig::Kobj::kIoObject, nullptr, &listed), 0);
+    expect("property names are an array", listed.find("<array>") != std::string::npos, 1);
+    for (const char* own : {"display-scale", "Numeric", "Flag", "Text", "Blob"})
+      expect(own, listed.find("<string>" + std::string(own) + "</string>") != std::string::npos, 1);
+    expect("property names do not name themselves",
+           listed.find("IORegistryEntryPropertyKeys") == std::string::npos, 1);
+    put32(names, 4096);
+    expect("property names have no bytes", ask(2812, 1, names), kIOReturnNoResources);
+  }
+  {
     std::string match;
     putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
     const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
@@ -3766,6 +4310,7 @@ int main() {
   const int32_t zero_dst[4] = {0, 0, 0, 0};
   expect("SwapEnd desktop-only preserves cursor", sendSwap(d_ids, zero_dst, 1), 0);
   expect("desktop swap ran present", g_changed_calls, 1);
+  expect("the first one hides the GPU host's layer, so it is sent again if it is the last", g_host_changed_calls, 1);
   expect("cursor still visible after desktop swap", g_cursor_rec.visible ? 1 : 0, 1);
 
   const uint32_t move_ids[5] = {3, 7, 9, 0, 0};
@@ -3794,6 +4339,7 @@ int main() {
   const uint32_t both_ids[5] = {4, 7, 9, 0, 0};
   expect("SwapEnd desktop and cursor", sendSwap(both_ids, c_dst1, 3), 0);
   expect("combined swap presented desktop", g_changed_calls, 2);
+  expect("with the layer hidden no picture is sent again", g_host_changed_calls, 1);
   expect("combined swap moved cursor", g_cursor_rec.x, 100);
 
   const uint32_t h_ids[5] = {5, 7, 0, 0, 0};
@@ -4414,6 +4960,75 @@ int main() {
         check_child("resumed swap 181 completed on host with pace_hidden=false",
                     wait_sig(603) && g_case_m_last_pace.load() == 0);
 
+        // A display that shows its pictures but takes longer for each than the compositor draws
+        // them: here each waits until it is let go. SwapEnd returns with kSwapsPending swaps
+        // unshown, no more, and long before the second it waits at most.
+        static std::vector<uint32_t> g_slow_shown;
+        static size_t g_slow_allowed = 0;
+        const auto case_m_hook = g_present_hidden_hook;
+        g_present_hidden_hook = [](uint32_t surface, bool* copied, bool* hidden, bool) -> bool {
+          if (surface == 0) return false;
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          g_swap_test_cv.wait_for(lock, std::chrono::seconds(4),
+                                  [] { return g_slow_shown.size() < g_slow_allowed; });
+          g_slow_shown.push_back(surface);
+          if (copied) *copied = true;
+          if (hidden) *hidden = false;
+          return true;
+        };
+        auto slow_shown = [] {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          return g_slow_shown.size();
+        };
+        auto slow_allow = [](size_t pictures) {
+          {
+            std::lock_guard<std::mutex> lock(g_swap_test_lock);
+            g_slow_allowed = pictures;
+          }
+          g_swap_test_cv.notify_all();
+        };
+        // SwapEnd with two swaps before it, the first of which is let go 100 ms later: whether it
+        // returned only then, and not for the second it waits at most.
+        auto third_waited = [&](uint32_t surf, uint64_t sig, size_t pictures) {
+          std::atomic<bool> let_go{false};
+          std::thread host([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            let_go.store(true);
+            slow_allow(pictures);
+          });
+          int64_t elapsed_ms = 0;
+          const bool sent = send_ms(surf, sig, &elapsed_ms) == 0;
+          const bool waited = let_go.load();
+          host.join();
+          return sent && waited && elapsed_ms < 900;
+        };
+        int64_t slow_ms[2] = {};
+        check_child("enqueue swap 185 on a slow display", send_ms(185, 610, &slow_ms[0]) == 0);
+        check_child("enqueue swap 186 behind it", send_ms(186, 611, &slow_ms[1]) == 0);
+        check_child("SwapEnd returned at once with one swap before it, or none",
+                    slow_ms[0] < 900 && slow_ms[1] < 900 && slow_shown() == 0);
+        check_child("SwapEnd of 187 waited for the first of two swaps before it, and no longer",
+                    third_waited(187, 612, 1) && slow_shown() == 1);
+        slow_allow(3);
+        check_child("every swap of the slow display was released",
+                    wait_sig(610) && wait_sig(611) && wait_sig(612));
+
+        // An eventless swap that another replaced is none that waits: behind 188 and 190,
+        // SwapEnd of 191 returns once 188 is shown.
+        check_child("enqueue swap 188 on the slow display", send_ms(188, 613, &slow_ms[0]) == 0);
+        check_child("enqueue eventless swap 189", sendFrame(189, 189) == 0);
+        check_child("enqueue eventless swap 190 in its place", sendFrame(190, 190) == 0);
+        check_child("SwapEnd of 191 did not count the replaced swap",
+                    third_waited(191, 614, 4) && slow_shown() == 4);
+        slow_allow(6);
+        check_child("the swaps around the replaced one were released", wait_sig(613) && wait_sig(614));
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          check_child("the slow display showed every swap but the replaced one, in order",
+                      g_slow_shown == std::vector<uint32_t>({185, 186, 187, 188, 190, 191}));
+        }
+        g_present_hidden_hook = case_m_hook;
+
         // N: Combined kSwap hide transition and swaps_blank() early wakeup.
         static std::atomic<int> g_case_n_swaps{0};
         static std::atomic<bool> g_case_n_entered_sleep{false};
@@ -4428,10 +5043,11 @@ int main() {
           if (hidden) *hidden = true;
           return gpulink::SwapResult::Panel;
         };
-        // After Case M's copied swap 181, g_front_on_host is true and shown is empty,
-        // so 1 wait + 1 signal takes the combined kSwap path.
+        // After the slow display's copied swap 191, g_front_on_host is true and shown is empty,
+        // so 1 wait + 1 signal takes the combined kSwap path. IOSurface token 0x3212
+        // and the legacy connection 0x3008 both name host event 8.
         check_child("enqueue first hidden swap 182 via combined kSwap",
-                    sendFrame(182, 182, 0x3008, 604, 0x3008, 604) == 0);
+                    sendFrame(182, 182, 0x3212, 604, 0x3008, 604) == 0);
         check_child("combined kSwap hidden frame 182 kept as panel front", wait_front(182));
         check_child("combined kSwap hook ran, notified viewer, and stays readable",
                     g_case_n_swaps.load() == 1 && g_changed_calls > changed_before_n &&
@@ -4458,6 +5074,45 @@ int main() {
           g_case_n_exited_sleep.store(true);
           return false;
         };
+
+        // One eventless swap replaces two that wait on the hidden display, the second of them
+        // with a picture that cannot be shown. Both their SwapEnds return with it, and not after
+        // the two seconds they wait at most.
+        {
+          auto held = [&](uint32_t surf_id, int holds) {
+            for (int i = 0; i < 400 && holds_of(surf_id) != holds; ++i)
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            // SwapEnd holds the surface just before it queues the swap.
+            if (holds) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return holds_of(surf_id) == holds;
+          };
+          std::atomic<int> returned{0};
+          std::vector<std::thread> callers;
+          auto call = [&](uint32_t swap_id, uint32_t surf_id) {
+            callers.emplace_back([&returned, &sendFrame, swap_id, surf_id] {
+              sendFrame(swap_id, surf_id);
+              returned.fetch_add(1);
+            });
+          };
+          call(192, 192);
+          for (int i = 0; i < 400 && !g_case_n_entered_sleep.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          call(193, 193);
+          check_child("hidden swap 193 waits behind 192", held(193, 1));
+          call(194, kInvalidLayoutSurf);
+          check_child("hidden swap 194 waits behind 193", held(kInvalidLayoutSurf, 1));
+          call(195, 195);
+          check_child("hidden swap 195 replaced both", held(193, 0) && held(kInvalidLayoutSurf, 0));
+          check_child("no SwapEnd returned before a picture was let go", returned.load() == 0);
+          const auto t0 = std::chrono::steady_clock::now();
+          g_case_n_release_sleep.store(true);
+          for (std::thread& caller : callers) caller.join();
+          check_child("every SwapEnd returned with the swap that replaced its own",
+                      std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000));
+        }
+        g_case_n_entered_sleep.store(false);
+        g_case_n_release_sleep.store(false);
+        g_case_n_exited_sleep.store(false);
         std::thread blanker([&] {
           for (int i = 0; i < 100 && !g_case_n_entered_sleep.load(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -5411,6 +6066,7 @@ auto test_compass_motion = []() {
 
   test_scaler_host_fallbacks();
   test_package_exchange_eof();
+  test_package_exchange_deadline();
   test_package_service(root);
 
   {
@@ -5457,6 +6113,32 @@ auto test_compass_motion = []() {
       const uint64_t second_par = ask_port(2802, mig::Kobj::kIoIterator, it_one);
       expect("non-recursive parent iterator yields only immediate IOMedia parent",
              first_par != ~0ull && conforms_to(first_par, "IOMedia") && second_par == ~0ull, 1);
+
+      // The disk ends with its last partition; the iSC one keeps its own size.
+      auto disk_number = [&](uint64_t node, const char* key) -> uint64_t {
+        std::string req, reply;
+        putCStr(req, key);
+        put32(req, 16);
+        uint64_t v = 0;
+        if (node == ~0ull || ask(2812, static_cast<uint32_t>(node), req, &reply) != 0 || reply.size() < 12) return 0;
+        memcpy(&v, reply.data() + 4, 8);
+        return v;
+      };
+      std::string isc_match;
+      putCStr(isc_match, "<dict><key>BSD Name</key><string>disk0s2</string></dict>");
+      const uint64_t isc = ask_port(2873, mig::Kobj::kIoObject, 0, isc_match);
+      const uint64_t part_base = disk_number(disk0s1, "Base"), part_size = disk_number(disk0s1, "Size");
+      struct statfs storage{};
+      char storage_path[path::kMax];
+      path::resolve("/private/var", true, storage_path);
+      expect("statfs of the storage", statfs(storage_path, &storage), 0);
+      // Compared whole: expect() takes 32 bits.
+      expect("disk0s1 has the storage's size",
+             part_size != 0 && part_size == uint64_t{storage.f_blocks} * storage.f_bsize, 1);
+      expect("disk0s2 keeps its size", disk_number(isc, "Size") == uint64_t{512} << 20, 1);
+      expect("disk0s1 starts where disk0s2 ends",
+             part_base != 0 && part_base == disk_number(isc, "Base") + disk_number(isc, "Size"), 1);
+      expect("disk0 ends with disk0s1", disk_number(first_par, "Size") == part_base + part_size, 1);
 
       if (blk_dev != ~0ull) {
         std::string req_down;
@@ -5787,6 +6469,145 @@ auto test_compass_motion = []() {
     expect("xml paired boolean matches", match_xml(kPaired) != ~0ull, 1);
     expect("xml mismatched boolean rejected", match_xml(kMismatch) == ~0ull, 1);
     expect("xml unclosed boolean rejected", match_xml(kUnclosed) == ~0ull, 1);
+    // AssistiveTouch shares an integer between two press timeouts. Define it
+    // on an ignored key and match a real service through the referenced usage.
+    expect("xml shared integer resolves to the original value",
+           match_xml("<dict><key>PrimaryUsagePage</key><integer>65280</integer>"
+                     "<key>IOProbeScore</key><integer ID=\"0\" size=\"32\">0x4</integer>"
+                     "<key>PrimaryUsage</key><integer IDREF=\"0\"/></dict>") != ~0ull, 1);
+    expect("xml duplicate integer definition rejected",
+           match_xml("<dict><key>IOProbeScore</key><integer ID=\"1\">4</integer>"
+                     "<key>IOKitDebug</key><integer ID=\"1\">5</integer></dict>") == ~0ull, 1);
+    expect("xml integer reference without a definition rejected",
+           match_xml("<dict><key>IOPropertyMatch</key><dict><key>Whole</key><true/></dict>"
+                     "<key>IOProbeScore</key><integer IDREF=\"0\"/></dict>") == ~0ull, 1);
+  }
+
+  {
+    std::string match;
+    putCStr(match, "<dict><key>PrimaryUsagePage</key><integer>65280</integer>"
+                   "<key>PrimaryUsage</key><integer>4</integer></dict>");
+    uint64_t als_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+    expect("ambient light service matched", als_obj != ~0ull, 1);
+    uint64_t als_conn = 0;
+    uint32_t* q = als_obj == ~0ull ? nullptr : open_hid_queue(als_obj, als_conn);
+    expect("ambient light queue opened", q != nullptr, 1);
+    if (q) {
+      expect("ambient light notify port registered", hid_request(2818, mig::Kobj::kIoConnect, als_conn).ret, 0);
+      auto send_als = [&](float x, float y, float z, uint64_t t_ns, uint32_t& out_level, double& out_cct) {
+        const uint32_t off = q[2];
+        hostlink::deliver_input({.kind = hostlink::Input::kSensor, .a = hostlink::kAmbientLight,
+                                 .x = x, .y = y, .z = z, .time_ns = t_ns});
+        const uint32_t end = q[2];
+        if (end <= off || off + 4 + 28 + 80 > end) return false;
+        const uint8_t* entry = reinterpret_cast<const uint8_t*>(q) + 12 + off;
+        uint32_t entry_size = 0;
+        memcpy(&entry_size, entry, 4);
+        if (entry_size != 28 + 80) return false;
+        const uint8_t* data = entry + 4 + 28;
+        memcpy(&out_level, data + 16, 4);
+        memcpy(&out_cct, data + 72, 8);
+        return true;
+      };
+      uint32_t level = 999;
+      double cct = -1.0;
+      const float nan = std::numeric_limits<float>::quiet_NaN();
+      expect("ambient light D65 event enqueued", send_als(95.047f, 100.0f, 108.883f, 9'000'000'000ull, level, cct), 1);
+      expect("ambient light D65 level", level, 100);
+      expect("ambient light D65 CCT near 6503K", cct > 6400.0 && cct < 6600.0, 1);
+      expect("ambient light pole event enqueued", send_als(0.5f, 0.1858f, 0.3142f, 9'010'000'000ull, level, cct), 1);
+      expect("ambient light pole CCT stays 0", cct == 0.0, 1);
+      expect("ambient light NaN event enqueued", send_als(nan, nan, nan, 9'020'000'000ull, level, cct), 1);
+      expect("ambient light NaN level clamped to 0", level, 0);
+      expect("ambient light NaN CCT stays 0", cct == 0.0, 1);
+      expect("ambient light negative Y event enqueued", send_als(1.0f, -1.0f, 0.0f, 9'030'000'000ull, level, cct), 1);
+      expect("ambient light negative Y level clamped to 0", level, 0);
+      expect("ambient light negative Y CCT stays 0", cct == 0.0, 1);
+    }
+  }
+
+  {
+    // Apple TV HDMI/HDR10 runtime handlers vs HomeView exclusion (fresh exec so iokit loads tvroot).
+    auto make_tv_registry = [&]() -> std::string {
+      std::vector<Val> color_arr;
+      for (uint64_t id = 1; id <= 7; ++id)
+        color_arr.push_back(Val::dictOf({{"ID", Val(id)}}));
+      Val timing_arr = Val::arrOf({Val::dictOf({{"ID", Val(uint64_t{1})}})});
+      Val tv_fb = Val::dictOf({
+          {"name", Val("disp0")},
+          {"class", Val("IOMobileFramebufferShim")},
+          {"chain", Val::arrOf({Val("IOMobileFramebufferShim"), Val("IOMobileFramebuffer"),
+                                Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+          {"id", Val(201)},
+          {"planes", Val(1)},
+          {"props", Val::dictOf({
+              {"AppleTV", Val(true)},
+              {"DisplayAttributes", Val::dictOf({
+                  {"SupportsPQEOTF", Val(true)},
+                  {"SupportsHDRStaticMetadataType1", Val(true)},
+              })},
+              {"ColorElements", Val::arrOf(color_arr)},
+              {"TimingElements", timing_arr},
+          })},
+          {"children", Val::arrOf({})},
+      });
+      auto av_node = [](const char* cls, uint64_t id) {
+        return Val::dictOf({
+            {"name", Val(cls)},
+            {"class", Val(cls)},
+            {"chain", Val::arrOf({Val(cls), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+            {"id", Val(id)},
+            {"planes", Val(1)},
+            {"props", Val::dictOf({{"IOClass", Val(cls)}})},
+            {"children", Val::arrOf({})},
+        });
+      };
+      Val tv_root = Val::dictOf({
+          {"name", Val("Root")},
+          {"class", Val("IORegistryEntry")},
+          {"chain", Val::arrOf({Val("IORegistryEntry"), Val("OSObject")})},
+          {"id", Val(1)},
+          {"planes", Val(3)},
+          {"props", Val::dictOf({})},
+          {"children", Val::arrOf({
+              tv_fb,
+              av_node("IOAVController", 202),
+              av_node("IOAVService", 203),
+              av_node("IOAVVideoInterface", 204),
+          })},
+      });
+      std::string bytes("\xd3\x00\x00\x00", 4);
+      encode(tv_root, true, bytes);
+      return bytes;
+    };
+    const std::string tv_bytes = make_tv_registry();
+    char tv_root_dir[128], tv_cache_dir[192], tv_reg_path[256], mk_tv[256];
+    snprintf(tv_root_dir, sizeof tv_root_dir, "%s/tvroot", root);
+    snprintf(tv_cache_dir, sizeof tv_cache_dir, "%s/System/Library/Caches/idroid", tv_root_dir);
+    snprintf(mk_tv, sizeof mk_tv, "mkdir -p %s", tv_cache_dir);
+    expect("mkdir tvroot cache dir", system(mk_tv), 0);
+    snprintf(tv_reg_path, sizeof tv_reg_path, "%s/registry.bin", tv_cache_dir);
+    FILE* tf = fopen(tv_reg_path, "wb");
+    expect("open tv registry.bin", tf != nullptr, 1);
+    if (tf) {
+      fwrite(tv_bytes.data(), 1, tv_bytes.size(), tf);
+      fclose(tf);
+    }
+    auto run_mode = [&](const char* mode) {
+      fflush(stdout);
+      pid_t child = fork();
+      if (child == 0) {
+        setenv("IOKIT_TV_TEST_ROOT", tv_root_dir, 1);
+        setenv("IOKIT_TV_TEST_MODE", mode, 1);
+        char* const args[] = {const_cast<char*>("iokittest"), nullptr};
+        execv("/proc/self/exe", args);
+        _exit(127);
+      }
+      int status = 0;
+      return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+    expect("Apple TV HDMI/HDR10 runtime handlers", run_mode("tv"), 1);
+    expect("HomeView excluded from Apple TV HDMI/HDR10 handlers", run_mode("homeview"), 1);
   }
 
   std::string rm = std::string("rm -rf ") + root;

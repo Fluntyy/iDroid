@@ -1,11 +1,11 @@
-# Builds the forked iDroid APK on top of upstream tiann/iDroid v0.13.0-92 (4849c2e9) beta binaries:
-# - ikernel, fwprep (DSC migration + iPhone 18 Pro Max profile + selective tweak-daemons),
-#   libidroidpanel.so, and Java app compile on ubuntu-24.04.
+# Builds the forked iDroid APK on top of upstream tiann/iDroid v0.15.2 (416b5ad4) release binaries:
+# - ikernel, fwprep (DSC migration + iPhone 18 Pro Max profile + selective tweak-daemons + flat external-audio graphs),
+#   libidroidpanel.so, and Gradle/Compose Android app compile on ubuntu-24.04.
 # - Patched libreims_vgpu.so (cached by gpu/sources.lock + gpu/patches/**) and patched
-#   libgpuhost.so compile on ubuntu-24.04.
+#   libgpuhost.so (#6399) compile on ubuntu-24.04.
 # - Untouched driver libraries (Turnip + PanVK), Metal bundles, gamepad filter,
 #   camera/airplay/audio/idroid-daemon/hooks-ios/hooks-tvos/stopwatch artifacts are staged from
-#   the official beta APK (sha256-verified).
+#   the pinned official v0.15.2 release APK (sha256-verified).
 name: APK
 
 on:
@@ -23,14 +23,14 @@ permissions:
   contents: read
 
 env:
-  NDK_VERSION: 29.0.14206865
-  BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: 299ed7691ffd266f6161f4bb71bef2707a329185faa29ba2b1b947cd94024868
+  NDK_VERSION: 30.0.16248370
+  RELEASE_APK_URL: https://github.com/tiann/iDroid/releases/download/v0.15.2/iDroid-v0.15.2.apk
+  RELEASE_APK_SHA256: 3d123f3dabefcaa2dd514305bf894dc46200836b91f527258bb9d42c387570ff
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,9 +43,11 @@ jobs:
           [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
-          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
-          test -f "$JAR"
+          for plat in android-36 android-37.0; do
+            JAR="$ANDROID_HOME/platforms/$plat/android.jar"
+            [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;$plat" >/dev/null
+            test -f "$JAR"
+          done
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
           command -v unzip >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q unzip; }
 
@@ -60,25 +62,25 @@ jobs:
           python3 scripts/check-translations.py
 
       - uses: actions/cache@v6
-        id: beta_apk
+        id: release_apk
         with:
-          path: build/upstream-beta
-          key: upstream-beta-apk-299ed7691f
+          path: build/upstream-v0152
+          key: upstream-v0152-apk-3d123f3dab
 
-      - name: Stage upstream beta guest bundles, drivers, daemon & hooks
+      - name: Stage upstream v0.15.2 guest bundles, drivers, daemon & hooks
         run: |
           set -euo pipefail
-          mkdir -p build/upstream-beta
-          APK=build/upstream-beta/iDroid-beta.apk
+          mkdir -p build/upstream-v0152
+          APK=build/upstream-v0152/iDroid-v0.15.2.apk
           if [ ! -f "$APK" ]; then
-            curl -fSL -o "$APK" "$BETA_APK_URL"
+            curl -fSL -o "$APK" "$RELEASE_APK_URL"
           fi
-          echo "$BETA_APK_SHA256  $APK" | sha256sum -c -
+          echo "$RELEASE_APK_SHA256  $APK" | sha256sum -c -
 
-          rm -rf "$RUNNER_TEMP/beta" && mkdir -p "$RUNNER_TEMP/beta"
-          unzip -q "$APK" -d "$RUNNER_TEMP/beta"
-          U="$RUNNER_TEMP/beta"
-          echo "Upstream beta revision: $(cat "$U/assets/revision.txt" 2>/dev/null || echo unknown)"
+          rm -rf "$RUNNER_TEMP/up" && mkdir -p "$RUNNER_TEMP/up"
+          unzip -q "$APK" -d "$RUNNER_TEMP/up"
+          U="$RUNNER_TEMP/up"
+          echo "Upstream v0.15.2 revision: $(cat "$U/assets/revision.txt" 2>/dev/null || echo unknown)"
 
           mkdir -p \
             build/gpu/host/bin build/gpu/host/lib build/gpu/driver \
@@ -124,7 +126,6 @@ jobs:
           [ ! -d "$U/assets/audio-mac/iDroidAudio.driver" ] || cp -R "$U/assets/audio-mac/iDroidAudio.driver" build/guest-audio-mac/
           [ ! -d "$U/assets/gamepad/GamepadOutput.plugin" ] || cp -R "$U/assets/gamepad/GamepadOutput.plugin" build/guest-gamepad/
 
-          # Unified daemon (#5385) + helper dylibs + hooks
           cp "$U/assets/daemons/idroid-daemon" build/guest-daemon/idroid-daemon
           [ ! -f "$U/assets/daemons-tv/idroid-daemon" ] || cp "$U/assets/daemons-tv/idroid-daemon" build/guest-daemon/idroid-daemon-tvos
           for platform in ios tvos; do
@@ -146,7 +147,6 @@ jobs:
           [ ! -f "$U/assets/native-clock-watch/idroid-stopwatch.dylib" ] || cp "$U/assets/native-clock-watch/idroid-stopwatch.dylib" build/guest-stopwatch/native-clock-watch/idroid-stopwatch.dylib
           [ ! -d "$U/assets/share/Payload" ] || cp -R "$U/assets/share/Payload" build/guest-installer/share/
 
-          # Fail fast if any critical guest asset changed path in the beta APK
           for req in \
             build/gpu/bundle/reims-graphics.bundle \
             build/guest-daemon/idroid-daemon \
@@ -157,13 +157,13 @@ jobs:
             build/guest-audio/iDroidAudio.driver/iDroidAudio; do
             test -s "$req" -o -d "$req" || { echo "::error::Missing staged asset: $req"; exit 1; }
           done
-          rm -rf "$RUNNER_TEMP/beta"
+          rm -rf "$RUNNER_TEMP/up"
 
       - uses: actions/cache/restore@v6
         id: gpu_dist
         with:
           path: build/gpu/dist
-          key: gpu-dist-v3-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+          key: gpu-dist-v0152-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
       - uses: actions/cache@v6
         if: steps.gpu_dist.outputs.cache-hit != 'true'
@@ -171,11 +171,11 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-gpu-v3-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          key: cargo-gpu-v0152-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
           restore-keys: |
-            cargo-gpu-v3-
+            cargo-gpu-v0152-
 
-      - name: Build patched libreims_vgpu.so (v0.13.0-92 + #5632 + #5634 + #5283 + TibiaME AIR)
+      - name: Build patched libreims_vgpu.so (v0.15.2 + #6381 + #5634 + TibiaME AIR)
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         env:
           GPU_ALLOW_REBASED: "1"
@@ -183,7 +183,7 @@ jobs:
           set -euo pipefail
           rm -rf build/gpu/dist
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
-          (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android)
           scripts/build-gpu.sh lib
           STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
@@ -192,9 +192,9 @@ jobs:
         if: steps.gpu_dist.outputs.cache-hit != 'true'
         with:
           path: build/gpu/dist
-          key: gpu-dist-v3-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
+          key: gpu-dist-v0152-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'scripts/build-gpu.sh', 'gpu/env.sh') }}
 
-      - name: Build patched gpu-host (v0.13.0-92 + #5532 deferred pages)
+      - name: Build patched gpu-host (v0.15.2 + #6399)
         run: |
           set -euo pipefail
           scripts/build-gpu.sh host
@@ -214,8 +214,19 @@ jobs:
             echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
           fi
 
+      - uses: actions/cache/restore@v6
+        id: gradle-deps
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: gradle-deps-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'gradle.properties', 'settings.gradle.kts', 'build.gradle.kts', 'app/build.gradle.kts', 'app/hidden-api/build.gradle.kts') }}
+          restore-keys: gradle-deps-
+
       - name: APK
         id: apk
+        env:
+          GRADLE_OPTS: -Dorg.gradle.caching=true
         run: |
           scripts/build-apk.sh | tee build/apk.log
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
@@ -238,9 +249,20 @@ jobs:
           if grep -qi vcodec build/apk-contents.txt; then echo "::error::APK unexpectedly contains vcodec"; exit 1; fi
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
+      - name: End Gradle
+        run: ./gradlew --stop
+
+      - uses: actions/cache/save@v6
+        if: steps.gradle-deps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/*
+            !~/.gradle/caches/build-cache-1
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+
       - name: Android HID tests
         run: |
-          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
           mkdir -p build/hid-tests
           for test in GamepadAudio GamepadInput GamepadPairing GamepadRumble GamepadTouch KeyboardUsage MouseState; do
             javac --release 8 -Xlint:-options -cp "$CP" -d build/hid-tests "tests/host/${test}Test.java"
@@ -251,7 +273,7 @@ jobs:
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/panel-tests
-          for test in GpuDriver ExitArchive PhoneDisplay AvcProtocol HapticDetector RichTapWorker AudioCatchUp PhantomGuide CameraSelection CellularMapping; do
+          for test in GpuDriver ExitArchive Locales SendActivity PhoneDisplay AvcProtocol CameraSelection CellularMapping; do
             if [ -f "tests/android/${test}Test.java" ]; then
               javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
               java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
@@ -259,13 +281,6 @@ jobs:
           done
           javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/host/MotionAxesTest.java
           java -cp "build/panel-tests:$CP" dev.idroid.panel.MotionAxesTest
-
-      - name: TV remote
-        run: |
-          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
-          mkdir -p build/tv-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/tv-tests tests/android/TvRemoteTest.java
-          java -cp "build/tv-tests:$CP" dev.idroid.panel.TvRemoteTest
 
       - uses: actions/upload-artifact@v7
         with:

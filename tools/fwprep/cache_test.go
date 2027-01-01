@@ -63,18 +63,20 @@ func TestHostOptions(t *testing.T) {
 		ldar    bool
 		noPauth bool
 		noLse2  bool
+		noLse   bool
 	}{
-		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
-		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
-		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
-		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
-		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
-		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
-		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
-		{"not arm64", "android", "386", hw(), false, false, false},
+		{"Android without RCpc, PAuth, LSE2 or LSE", "android", "arm64", hw(), true, true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapATOMICS, hwcapPACA, hwcapUSCAT), true, false, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapUSCAT), false, true, false, false},
+		{"Android without LSE2", "android", "arm64", hw(hwcapATOMICS, hwcapLRCPC, hwcapPACA), false, false, true, false},
+		{"Android with LSE alone", "android", "arm64", hw(hwcapATOMICS), true, true, true, false},
+		{"Linux without RCpc, PAuth, LSE2 or LSE", "linux", "arm64", hw(), true, true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false, false},
 	} {
 		got := hostOptions(c.goos, c.goarch, c.hwcap)
-		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2, NoLse: c.noLse}); got != want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
 		}
 	}
@@ -367,6 +369,44 @@ func TestPlainLdapr(t *testing.T) {
 	} {
 		if got := plainLdapr(c.in); got != c.want {
 			t.Errorf("%s: %#08x -> %#08x, want %#08x", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// An OTA's cache is prepared for the device the options name, not for this machine.
+func TestOTACacheTakesTheOptions(t *testing.T) {
+	le := binary.LittleEndian
+	for _, o := range []Options{{}, {Ldar: true}} {
+		b, m := pauthImage("/usr/lib/libexample.dylib")
+		copy(b, "dyld_v1  arm64e")
+		le.PutUint32(b[0x10:], 0x200)
+		le.PutUint32(b[0x14:], 1)
+		le.PutUint64(b[0x200:], m.addr)
+		le.PutUint64(b[0x208:], m.size)
+		le.PutUint64(b[0x210:], m.foff)
+		le.PutUint32(b[0x21c:], m.initp)
+		le.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0, [x1]
+		root := t.TempDir()
+		path := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := otaInstallOptions(root, o).afterWrite(path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint32(0xF8BFC020)
+		if o.Ldar {
+			want = 0xC8DFFC20
+		}
+		if w := le.Uint32(got[m.foff+0x1004:]); w != want {
+			t.Fatalf("%+v: %#x, want %#x", o, w, want)
 		}
 	}
 }

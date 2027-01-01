@@ -165,6 +165,24 @@ bool copy_out_audit_addr(const AuditSession& s, uint64_t dst, size_t len) {
   return true;
 }
 
+// auditpinfo_addr_t (56 bytes on 64-bit Darwin) inserts 4 bytes of alignment padding
+// between ap_asid (offset 40) and uint64_t ap_flags (offset 48). Caller passes dst = a[1] + 4
+// and len = buffer_len - 4 (at least 52 bytes).
+bool copy_out_audit_pinfo_addr(const AuditSession& s, uint64_t dst, size_t len) {
+  if (!vm::range_in_guest(dst, len)) return false;
+  uint8_t buf[52] = {};
+  memcpy(buf + 0, &s.auid, 4);
+  memcpy(buf + 4, &s.mask_s, 4);
+  memcpy(buf + 8, &s.mask_f, 4);
+  memcpy(buf + 12, s.termid, 24);
+  memcpy(buf + 36, &s.asid, 4);
+  memcpy(buf + 44, &s.flags, 8);
+  size_t head = len < sizeof buf ? len : sizeof buf;
+  if (head && !copy_out(dst, buf, head)) return false;
+  if (len > sizeof buf && !zero_guest(dst + sizeof buf, len - sizeof buf)) return false;
+  return true;
+}
+
 void persona_fill(uint8_t* info, uint32_t id, int32_t type, uint32_t uid, const char* name) {
   memset(info, 0, 348);
   uint32_t v = 2;  // PERSONA_INFO_V2
@@ -185,20 +203,22 @@ PersonaTable* personas() {
     shm::Hold h(g_personas->lock);
     // tvOS usermanagerd registers all personas itself, including the system one.
     if (g_personas->n == 0 && !identity::tv()) {
-      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
-      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
-                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
-      persona_fill(g_personas->info[1], kPresetProxyPersona, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
-      g_personas->n = 2;
+      // iOS 27's usermanagerd derives uid 501's personal persona unique string as this UUID and
+      // skips kpersona_palloc when id 1000 already exists; containermanagerd validates queries by
+      // it. An older one skips it too, but names the persona by a UUID it made up on the first
+      // boot: there it has to find none and register its own, as on a device. With this name
+      // containermanagerd knew no app's user, and none got its group containers.
+      int& n = g_personas->n;
+      if (!identity::older())
+        persona_fill(g_personas->info[n++], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                     "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
+      persona_fill(g_personas->info[n++], kPresetProxyPersona, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->next_id = 2;
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
       // caller's (containermanagerd refuses a client without one): there every process is
       // in the kernel's system persona unless it was put in another.
-      if (identity::watch()) {
-        persona_fill(g_personas->info[2], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
-        g_personas->n = 3;
-      }
+      if (identity::watch())
+        persona_fill(g_personas->info[n++], kSystemPersona, 4 /*PERSONA_SYSTEM*/, 0, "system");
     }
   }
   return g_personas;
@@ -578,7 +598,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if (cmd == 28 /*A_GETPINFO_ADDR*/) {
-        if (!a[1] || len < 44) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (!a[1] || len < 56) { *out = Sys::fail(d::EINVAL_); return true; }
         int32_t pid = 0;
         if (!copy_in(&pid, a[1], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
         AuditSession snap{};
@@ -591,7 +611,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
           snap = *s;
         }
-        *out = copy_out_audit_addr(snap, a[1] + 4, len - 4) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
+        *out = copy_out_audit_pinfo_addr(snap, a[1] + 4, len - 4) ? Sys::ok(0) : Sys::fail(d::EFAULT_);
         return true;
       }
       *out = Sys::ok(0);

@@ -2,16 +2,20 @@
 
 // Host test of cpufreq list parsing and big.LITTLE perflevel classification.
 //   scripts/test-host.sh
+#include <cerrno>
 #include <cstdio>
 #include <initializer_list>
 #include <thread>
 
+#include "../../kernel/all_cpus.h"
 #include "../../kernel/cpu_topo.h"
 #include "../../kernel/home_cores.h"
 #include "../../kernel/launch_boost.h"
+#include "../../kernel/start_boost.h"
 
 namespace idroid {
 void logf(const char*, ...) {}
+namespace commpage { uint64_t host_frequency() { return 26000000; } }  // an Exynos 2100, whose CNTFRQ_EL0 differs
 }  // namespace idroid
 
 namespace cpu_topo = idroid::cpu_topo;
@@ -23,6 +27,136 @@ static int failures;
 static void check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok" : "FAIL", what);
   if (!ok) ++failures;
+}
+
+static void test_all_cpus() {
+  namespace ac = idroid::all_cpus;
+  // An app's thread held to CPUs 4-7 of eight, as Linux keeps it: what is asked, within the cpuset.
+  static cpu_set_t mask, cpuset;
+  static int refuse;
+  auto cpus = [](int from, int to) {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    for (int c = from; c <= to; ++c) CPU_SET(c, &s);
+    return s;
+  };
+  constexpr ac::Affinity sys{
+      [](pid_t, size_t, cpu_set_t* out) { *out = mask; return 0; },
+      [](pid_t who, size_t, const cpu_set_t* want) {
+        if (refuse || who) {
+          errno = refuse;
+          return -1;
+        }
+        CPU_AND(&mask, want, &cpuset);
+        return 0;
+      }};
+  cpuset = cpus(0, 7), mask = cpus(4, 7);
+  ac::Taken t = ac::take(sys);
+  check(t.widened() && t.before == 4 && t.after == 8 && CPU_EQUAL(&mask, &cpuset),
+        "all CPUs: an inherited affinity ends");
+  t = ac::take(sys);
+  check(!t.widened() && !t.error && t.after == 8, "all CPUs: with every CPU there is nothing to say");
+  cpuset = mask = cpus(0, 3);
+  t = ac::take(sys);
+  check(!t.widened() && t.after == 4 && CPU_EQUAL(&mask, &cpuset), "all CPUs: a cpuset keeps its say");
+  cpuset = cpus(0, 7), mask = cpus(4, 7), refuse = EPERM;
+  t = ac::take(sys);
+  check(!t.widened() && t.error == EPERM && t.after == 4, "all CPUs: a refusal changes nothing");
+
+  // Linux itself: on another thread, so that the test keeps its own CPUs.
+  std::thread([] {
+    cpu_set_t was, one, now, child;
+    for (cpu_set_t* s : {&was, &one, &now, &child}) CPU_ZERO(s);
+    if (sched_getaffinity(0, sizeof was, &was) || CPU_COUNT(&was) < 2) {
+      printf("skip all CPUs: on Linux, for want of a second CPU\n");
+      return;
+    }
+    for (int c = 0; c < CPU_SETSIZE && !CPU_COUNT(&one); ++c)
+      if (CPU_ISSET(c, &was)) CPU_SET(c, &one);
+    check(!sched_setaffinity(0, sizeof one, &one), "all CPUs: a thread is held to one");
+    const ac::Taken real = ac::take();
+    check(!sched_getaffinity(0, sizeof now, &now) && real.widened() && real.before == 1 &&
+              CPU_COUNT(&now) == real.after, "all CPUs: Linux gives them back");
+    int error = -1;
+    std::thread([&] { error = sched_getaffinity(0, sizeof child, &child); }).join();
+    check(!error && CPU_EQUAL(&child, &now), "all CPUs: and a thread started after it has them too");
+  }).join();
+}
+
+static void test_start_boost() {
+  namespace sb = idroid::start_boost;
+  static int64_t now;
+  static int calls;
+  static uint32_t clamp;
+  static long answer;
+  now = 1000, calls = 0, clamp = 0, answer = 0;
+  check(sb::sys_ticks(sb::kForkNs) == 1300000, "start boost: a window is in ticks of the measured rate");
+  sb::g_now = [] { return now; };
+  sb::g_ticks = [](int64_t ns) { return ns; };
+  sb::g_clamped = [] { return static_cast<long>(clamp); };
+  sb::g_clamp = [](uint32_t v) { ++calls; if (!answer) clamp = v; return answer; };
+  sb::begin(100);
+  sb::begin(50);
+  check(sb::active() && clamp == 1024 && calls == 1, "start boost: a second begin asks nothing more");
+  now += 99;
+  sb::tick();
+  check(sb::active(), "start boost: and does not shorten the window");
+  {
+    sb::ThreadGuard guard;
+    check(clamp == 0, "start boost: a new thread inherits no clamp");
+  }
+  check(clamp == 1024, "start boost: its creator has it back");
+  ++now;
+  sb::tick();
+  check(!sb::active() && clamp == 0, "start boost: the window ends");
+  sb::begin(100);
+  now += 100;
+  for (int i = 0; i < 4; ++i) sb::on_trap();
+  check(!sb::active() && clamp == 0, "start boost: at one of the next four traps");
+  calls = 0;
+  sb::tick();
+  { sb::ThreadGuard guard; }
+  check(calls == 0, "start boost: nothing is asked outside a window");
+  sb::begin(100);
+  sb::begin(100, sb::kFast);
+  check(sb::active() && clamp == sb::kFast, "start boost: after a fork the parent asks for less");
+  { sb::ThreadGuard guard; }
+  check(clamp == sb::kFast, "start boost: and still does after a new thread");
+  sb::begin(100);
+  check(clamp == sb::kFastest, "start boost: until it starts a program itself");
+  sb::end();
+  check(!clamp, "start boost: nothing of either stays");
+  clamp = 300;
+  sb::begin(100);
+  {
+    sb::ThreadGuard guard;
+    check(clamp == 300, "start boost: a new thread inherits the clamp there was");
+  }
+  check(clamp == 1024, "start boost: over another clamp");
+  sb::end();
+  check(clamp == 300, "start boost: which is put back");
+  sb::begin(100);
+  clamp = 512;
+  sb::end();
+  check(!sb::active() && clamp == 512, "start boost: one set meanwhile stays");
+  sb::begin(100);
+  clamp = 700;
+  calls = 0;
+  { sb::ThreadGuard guard; }
+  check(!sb::active() && clamp == 700 && !calls, "start boost: and ends the window at a new thread");
+  sb::begin(100, sb::kFast);
+  check(sb::active() && clamp == 700, "start boost: a stronger clamp is not lowered after a fork");
+  sb::begin(100);
+  check(clamp == sb::kFastest, "start boost: only raised");
+  sb::begin(100, sb::kFast);
+  check(clamp == 700, "start boost: and lowered to what it was");
+  sb::end();
+  check(clamp == 700, "start boost: which stays");
+  calls = 0;
+  answer = -1;
+  sb::begin(100);
+  sb::begin(100);
+  check(!sb::active() && calls == 1, "start boost: a host that refuses is asked once");
 }
 
 static cpu_topo::Policy make_policy(long max_khz, const char* list) {
@@ -43,6 +177,8 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  test_all_cpus();
+  test_start_boost();
   {
     check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");
     home_cores::Placement state;

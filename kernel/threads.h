@@ -81,6 +81,8 @@ void qos_place_exec(bool on);
 // The new program's first thread, on the cluster of the class it starts with. After --home-cores
 // has taken the thread it places, which is not placed here.
 void qos_place_start();
+// The niceness of every thread that runs the program's code again, after start_order::goes_first() changed.
+void qos_nice_apply_again();
 void qos_nice_apply(uint32_t qos);
 void qos_nice_background(bool background);
 // Run first on each new host thread (create_host_thread), once qos_nice_init found niceness

@@ -4,11 +4,16 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.media.AudioRouting;
 import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
 
@@ -32,6 +37,9 @@ import java.nio.ByteOrder;
 final class AudioLink {
     private static final String TAG = "iDroidAudio";
     private static final int FORMAT = 0x55414449;  // 'IDAU'
+    /** Preference: bypass Apple's built-in speaker EQ when playing through USB DAC, BT, or wired headphones. */
+    static final String AUTO_BYPASS_APPLE_EQ = "auto_bypass_apple_eq";
+    private static final int EQ_MAGIC = 0x51454449;  // 'IDEQ'
     /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
     private static final int IDLE_MS = 80;
     /** Target jitter cushion ahead of the playback head: absorbs Liquid Glass/notification stalls. */
@@ -232,6 +240,117 @@ final class AudioLink {
 
     private AudioDeviceInfo headset;
     private AudioTrack active;
+    private int lastFlatEq = -1;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private AudioDeviceCallback deviceCallback;
+    private AudioManager deviceCallbackManager;
+    private final AudioRouting.OnRoutingChangedListener routingListener = router -> reportAudioEq();
+
+    static boolean isExternalAudioOutput(AudioDeviceInfo d) {
+        if (d == null || !d.isSink()) return false;
+        int t = d.getType();
+        return t != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                && t != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                && t != AudioDeviceInfo.TYPE_TELEPHONY
+                && t != AudioDeviceInfo.TYPE_UNKNOWN;
+    }
+
+    static boolean detectExternalMediaRoute(Context c, AudioTrack activeTrack) {
+        if (activeTrack != null) {
+            AudioDeviceInfo routed = activeTrack.getRoutedDevice();
+            if (routed != null) return isExternalAudioOutput(routed);
+        }
+        AudioManager am = c.getSystemService(AudioManager.class);
+        if (am == null) return false;
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                AudioAttributes media = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+                for (AudioDeviceInfo d : am.getDevicesForAttributes(media)) {
+                    if (isExternalAudioOutput(d)) return true;
+                }
+                return false;
+            } catch (RuntimeException ignored) {
+                // Fall through to connected-outputs scan.
+            }
+        }
+        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            int t = d.getType();
+            if (t == AudioDeviceInfo.TYPE_USB_DEVICE
+                    || t == AudioDeviceInfo.TYPE_USB_HEADSET
+                    || t == AudioDeviceInfo.TYPE_USB_ACCESSORY
+                    || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                    || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                    || t == AudioDeviceInfo.TYPE_LINE_ANALOG
+                    || t == AudioDeviceInfo.TYPE_LINE_DIGITAL
+                    || t == AudioDeviceInfo.TYPE_HDMI
+                    || t == AudioDeviceInfo.TYPE_HDMI_ARC
+                    || t == AudioDeviceInfo.TYPE_AUX_LINE
+                    || t == AudioDeviceInfo.TYPE_HEARING_AID
+                    || (Build.VERSION.SDK_INT >= 31 && (t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || t == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                            || t == AudioDeviceInfo.TYPE_HDMI_EARC))
+                    || (Build.VERSION.SDK_INT >= 33 && t == AudioDeviceInfo.TYPE_BLE_BROADCAST)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean autoBypassAppleEq(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(AUTO_BYPASS_APPLE_EQ, true);
+    }
+
+    void reportAudioEq() {
+        if (app == null) return;
+        AudioTrack track;
+        synchronized (this) {
+            track = active;
+        }
+        boolean external = detectExternalMediaRoute(app, track);
+        boolean wantFlat = autoBypassAppleEq(app) && external;
+        int val = wantFlat ? 1 : 0;
+        synchronized (this) {
+            if (val == lastFlatEq) return;
+            lastFlatEq = val;
+        }
+        String devName = "default";
+        if (track != null && track.getRoutedDevice() != null) {
+            AudioDeviceInfo r = track.getRoutedDevice();
+            devName = r.getType() + ":" + r.getProductName();
+        }
+        Log.i(TAG, "audio output route=" + devName + " external=" + external + " flatEq=" + wantFlat);
+        ByteBuffer pkt = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        pkt.putInt(EQ_MAGIC).putInt(val);
+        BatteryLink.post(app, pkt.array());
+    }
+
+    private void registerDeviceCallback() {
+        if (app == null) return;
+        AudioManager am = app.getSystemService(AudioManager.class);
+        if (am == null || deviceCallback != null) return;
+        AudioDeviceCallback cb = new AudioDeviceCallback() {
+            @Override public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                devicesChanged(app);
+            }
+            @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                devicesChanged(app);
+            }
+        };
+        am.registerAudioDeviceCallback(cb, main);
+        deviceCallback = cb;
+        deviceCallbackManager = am;
+    }
+
+    private void unregisterDeviceCallback() {
+        if (deviceCallback != null && deviceCallbackManager != null) {
+            try { deviceCallbackManager.unregisterAudioDeviceCallback(deviceCallback); } catch (RuntimeException ignored) {}
+        }
+        deviceCallback = null;
+        deviceCallbackManager = null;
+    }
 
     // Both input and audio device callbacks can be first on plug or unplug.
     // Hold the same lock when detaching a track, so callbacks never race release().
@@ -243,6 +362,7 @@ final class AudioLink {
             headset = device;
             if (active != null) route();
         }
+        reportAudioEq();
     }
 
     private void route() {
@@ -271,7 +391,7 @@ final class AudioLink {
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
     private boolean systemAudioEffects() {
-        return app != null && Device.current(app) == Device.PHONE
+        return app != null && Device.current(app).iphone()
                 && app.getSharedPreferences("panel", 0)
                 .getBoolean(MainActivity.AUDIO_EFFECTS, false);
     }
@@ -469,6 +589,7 @@ final class AudioLink {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
+        unregisterDeviceCallback();
         if (t != null) t.interrupt();
     }
 
@@ -485,9 +606,11 @@ final class AudioLink {
 
     private void run() {
         raiseAudioPriority();
+        registerDeviceCallback();
+        reportAudioEq();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
-        int attempt = 0;
+        AudioReconnectPolicy reconnect = new AudioReconnectPolicy();
         while (running) {
             AudioTrack track = null;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -531,6 +654,8 @@ final class AudioLink {
                     active = track;
                     route();
                 }
+                track.addOnRoutingChangedListener(routingListener, main);
+                reportAudioEq();
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 int holdChunkFrames = Math.min(target, Math.max(1, rate * AudioIdlePolicy.HOLD_CHUNK_MS / 1000));
@@ -539,7 +664,7 @@ final class AudioLink {
                 // whole track, which is the default start threshold on streaming tracks.
                 if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
                 // Reset retry backoff only after format validation and AudioTrack init succeed.
-                attempt = 0;
+                reconnect.onSessionReady();
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -758,11 +883,19 @@ final class AudioLink {
                     carry = rem;
                 }
             } catch (IOException | RuntimeException e) {
-                if (running) Log.d(TAG, "audio link reconnect", e);
+                if (running) {
+                    AudioReconnectPolicy.LogLevel level = reconnect.recordFailure();
+                    if (level == AudioReconnectPolicy.LogLevel.FULL) {
+                        Log.d(TAG, "audio link reconnect", e);
+                    } else if (level == AudioReconnectPolicy.LogLevel.SUMMARY) {
+                        Log.d(TAG, "audio link reconnect (" + reconnect.failureCount() + "): " + e.getMessage());
+                    }
+                }
             } finally {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
+                    if (active != null) { try { active.removeOnRoutingChangedListener(routingListener); } catch (RuntimeException ignored) {} }
                     active = null;
                 }
                 if (track != null) track.release();
@@ -774,7 +907,7 @@ final class AudioLink {
                 abandonFocus();
             }
             try {
-                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
+                Thread.sleep(reconnect.nextDelayMs());
             } catch (InterruptedException e) {
                 return;
             }

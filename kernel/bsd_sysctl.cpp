@@ -28,6 +28,7 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
+#include "motion_socket.h"
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
@@ -151,7 +152,7 @@ const Entry* by_hw_optional_name(const char* n, size_t len) {
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
-    {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
+    {"kern.osrelease", {1, 2}, [] { return str(identity::os_release()); }},
     {"kern.osrevision", {1, 3}, [] { return i32(199506); }},
     {"kern.version", {1, 4}, [] { return str(loader::is_macos()
         ? "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
@@ -178,6 +179,10 @@ const Entry kEntries[] = {
     // Without a controller bluetoothd would exit on chip boot failure and
     // launchd would restart it forever. In a VM it stays up, idle (#1128).
     {"kern.hv_vmm_present", {0}, [] {
+      // N301AP uses the simulated headset in the shell. The display server
+      // and launchd must retain the framebuffer-backed compositor path.
+      if (identity::vision())
+        return i32(strcmp(g_exe_path, "/sbin/launchd") && strcmp(g_exe_path, "/usr/libexec/backboardd"));
       return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
@@ -190,6 +195,10 @@ const Entry kEntries[] = {
     // The booted volume's UUID: apfs_boot_util finds the boot device by it, and AppSSODaemon
     // aborts where it is missing (+[NSString stringWithUTF8String:]: NULL cString).
     {"kern.bootuuid", {0}, [] { return str(iokit::boot_volume_uuid()); }},
+    // APFS's answer on a Mac started from a sealed, read-only System volume beside a Data volume
+    // (measured on one). mds keeps its index under /System/Volumes/Data only where it is set, and
+    // elsewhere writes one its own path check refuses, so it began a new index at every start.
+    {"vfs.generic.apfs.rosp", {0}, [] { return i32(2); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
@@ -233,6 +242,10 @@ const Entry kEntries[] = {
     {"hw.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
     {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    // How many processors those cores are in: XNU says 1 on arm64, whatever the chip
+    // (bsd/kern/kern_mib.c).
+    // Microsoft Teams for the Mac aborts where the name is missing.
+    {"hw.packages", {0}, [] { return i32(1); }},
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
     {"hw.cpusubtype", {0}, [] { return i32(static_cast<int32_t>(identity::get().cpu_subtype)); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
@@ -306,6 +319,7 @@ constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 bool entry_visible(const Entry& e) {
+  if (!loader::is_macos() && !strcmp(e.name, "vfs.generic.apfs.rosp")) return false;
   return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
 }
 
@@ -464,8 +478,9 @@ constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's s
 // run here; the higher, the better). libdyld asks it for each slice of /usr/lib/dyld to know the
 // architectures a process can be launched as, and installd from those which apps are
 // compatible: without an answer an arm64e_x1 firmware (an iPhone Duo's) has nothing runnable.
-// Answered there only: the other firmwares ran without it, as they are.
-bool grades_cputype() { return identity::get().cpu_subtype == 12; }
+// iOS 18's lsd and installd ask it for every app too, and take none without. Answered there
+// only: the other firmwares ran without it, as they are.
+bool grades_cputype() { return identity::get().cpu_subtype == 12 || identity::older(); }
 
 Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newlen) {
   if (!newp || newlen < sizeof(int32_t) * 2) return Sys::fail(d::EINVAL_);
@@ -476,7 +491,7 @@ Sys grade_cputype(uint64_t oldp, uint64_t oldlenp, uint64_t newp, uint64_t newle
   if (pair[0] == 0x0100000C) {  // CPU_TYPE_ARM64
     if (subtype == 0 || subtype == 1) grade = 1;      // arm64, arm64v8
     else if (subtype == 2) grade = 2;                 // arm64e
-    else if (subtype == 12) grade = 3;                // arm64e_x1
+    else if (subtype == 12 && identity::get().cpu_subtype == 12) grade = 3;  // arm64e_x1
   }
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint64_t cap = 0;
@@ -533,13 +548,13 @@ Sys motion_value(const uint64_t* a) {
   const int len = snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "idroid.motion.%u", getuid());
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::EIO_);
-  timeval timeout{0, 100000};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
   ucred peer{};
   socklen_t size = sizeof peer;
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
+  const int64_t deadline = motion_socket::deadline_us(100);
+  bool ok = deadline >= 0 &&
+            connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
             getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == getuid() &&
-            recv(fd, sample, sizeof sample, MSG_WAITALL) == sizeof sample;
+            motion_socket::recv_all(fd, sample, sizeof sample, deadline);
   close(fd);
   if (!ok) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -900,8 +915,13 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   size_t args = 0;
   if (!proc::exec_of(pid, data + 4, path::kMax, &kept, kept_args, sizeof kept_args, &args))
     return Sys::fail(d::EINVAL_);
+  path::to_process_name(data + 4);
   // XNU pads the path with NULs to a multiple of 8 bytes (none where its NUL ends one).
-  const size_t at = 4 + ((strlen(data + 4) + 1 + 7) & ~size_t{7});
+  const size_t path_len = strlen(data + 4);
+  const size_t at = 4 + ((path_len + 1 + 7) & ~size_t{7});
+  // A name shortened by to_process_name() leaves the old tail behind it; clear that with
+  // the padding so only the path remains before the arguments.
+  memset(data + 4 + path_len, 0, at - 4 - path_len);
   memcpy(data + at, kept_args, args);
   int32_t argc = static_cast<int32_t>(kept);
   if (!args) {
@@ -910,6 +930,7 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
     memcpy(data + at, data + 4, args);
     argc = 1;
   }
+  data[at + args] = 0;
   memcpy(data, &argc, sizeof argc);
   uint64_t size = at + args + 1;
   if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -1078,6 +1099,10 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
     if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
+      if (!dv && g_ndyn == 64) {
+        ILOG(kMissing, "sysctlbyname %.*s set (table full)", static_cast<int>(a[1]), nm);
+        return Sys::ok();
+      }
       uint32_t dlen = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
       uint8_t tmp[sizeof dv->val];
       if (dlen && !copy_in(tmp, a[4], dlen)) return Sys::fail(d::EFAULT_);

@@ -10,7 +10,6 @@ shader pipeline (e.g. TibiaME's OpenGL ES #main) fails translation.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
-index 0000000000..0000000000 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
 @@ -535,7 +535,7 @@ impl std::fmt::Display for Said<'_> {

@@ -35,6 +35,7 @@
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -59,6 +60,10 @@ void logf(const char* fmt, ...) {
   fputc(10, stderr);
   abort();
 }
+namespace identity {
+static bool g_older = false;  // an iOS before 27
+bool older() { return g_older; }
+}  // namespace identity
 namespace path {
 static char g_shm_dir[256];  // of this run alone (main)
 const char* shm_dir() { return g_shm_dir; }
@@ -133,9 +138,11 @@ uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
 uint32_t g_rows = 64;
+SurfacePlaneLayout g_plane_layout{64, 64, 0, 0};
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 uint32_t surface_row_alignment() { return g_rows; }
+SurfacePlaneLayout surface_plane_layout() { return g_plane_layout; }
 bool g_polling = false;
 bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_ram_fd < 0) return false;
@@ -146,7 +153,9 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
 }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
+std::atomic<uint32_t> last_gone{0};
 bool surface_gone(uint32_t id) {
+  last_gone = id;
   if (id != g_legacy_busy) return true;
   ++g_legacy_timeouts;
   return false;
@@ -173,6 +182,24 @@ uint32_t released_surfaces(std::span<const uint32_t> ids) {
 std::function<void()> g_during_lock;
 void surface_lock(uint32_t, bool) {
   if (g_during_lock) g_during_lock();
+}
+uint64_t g_event = 0;
+std::vector<uint64_t> g_unnamed;
+std::function<void()> g_during_export;
+bool g_refuse_event = false;
+uint64_t event_port_open() { return ++g_event; }
+void event_port_gone(uint64_t name) { g_unnamed.push_back(name); }
+int32_t event_method(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
+                     std::span<uint64_t> out) {
+  if (in.size() != 3 || in[1] != 22) return -1;
+  if (selector == kEventExport && out.size() == 1) {
+    if (g_during_export) g_during_export();
+    out[0] = g_refuse_event ? 1 : 0;
+  } else if (selector == kEventImport && out.size() == 2) {
+    out[0] = 0;
+    out[1] = 100 + name;
+  } else return -1;
+  return 0;
 }
 uint32_t g_published = 0;
 void surface_publish(uint32_t id) { g_published = id; }
@@ -619,7 +646,8 @@ int main() {
     check(iosurface::layout(p) && p.offset == 0x30100, "single-plane BGRA with IOSurfaceOffset accepted");
   }
   {
-    // Single-plane surface with IOSurfaceOffset exceeding alloc_size must be refused.
+    // A size that stops short of the rows' own elements is refused: the lead an IOSurfaceOffset
+    // puts before them is added to the allocation, not taken out of the creator's size (below).
     iosurface::Props p{};
     p.width = 640;
     p.height = 360;
@@ -627,8 +655,24 @@ int main() {
     p.bytes_per_row = 3072;
     p.bytes_per_element = 4;
     p.offset = 0x30100;
-    p.alloc_size = 0x30100 + 359 * 3072 + 640 * 4 - 1;
-    check(!iosurface::layout(p), "single-plane BGRA short of offset + visible rows refused");
+    p.alloc_size = 359 * 3072 + 640 * 4 - 1;
+    check(!iosurface::layout(p), "single-plane BGRA short of its visible rows refused");
+  }
+  {
+    // The 'L008' luma surface a barcode scanner asks for: a size of exactly its rows
+    // (1536 bytes of row x 2304) and the 512-byte IOSurfaceOffset CoreVideo puts before them,
+    // left out of the size it gives. The offset is backed on top of the rows, not refused.
+    iosurface::Props p{};
+    p.width = 1512;
+    p.height = 2304;
+    p.pixel_format = 0x4c303038;  // 'L008'
+    p.bytes_per_row = 1536;
+    p.bytes_per_element = 1;
+    p.offset = 0x200;
+    p.alloc_size = 0x360000;
+    check(iosurface::layout(p) && p.offset == 0x200 &&
+              p.alloc_size == vm::round_up(0x200 + 0x360000),
+          "L008 rows and an offset left out of its size lay out");
   }
   {
     // Second plane with explicit IOSurfacePlaneBase == 0 aliasing plane 0 must be refused
@@ -914,6 +958,65 @@ int main() {
     gpu::g_rows = 64;
   }
   {
+    // Driver-probed plane layout: Maleoon 910 (512B rows, 4 KiB offset/size alignment) keeps
+    // 512B row strides and page-aligns derived plane offsets/sizes.
+    gpu::g_rows = 512;
+    gpu::g_plane_layout = {4096, 4096, 0, 0};
+    iosurface::Props p{};
+    p.width = 1170;
+    p.height = 659;
+    p.pixel_format = 0x62336138;  // 'b3a8'
+    p.plane_count = 2;
+    p.planes[0] = {1170, 659, 0, 0, 0, 4, 1, 1};
+    p.planes[1] = {1170, 659, 0, 0, 0, 1, 1, 1};
+    check(iosurface::layout(p) && p.planes[0].bytes_per_row == 5120 &&
+              p.planes[1].bytes_per_row == 1536 &&
+              p.planes[0].size == 3375104 &&
+              p.planes[1].base == 3375104 &&
+              p.planes[1].offset == 3375104 &&
+              p.planes[1].size == 1015808 &&
+              p.alloc_size == 4390912,
+          "512B host alignment keeps 512B row strides and page-aligns derived plane offsets/sizes");
+    // Mali-G715 (64B rows/alignment, 256B per 128x64 tile + 64B header tail) appends exact tail.
+    gpu::g_rows = 64;
+    gpu::g_plane_layout = {64, 64, 256, 64};
+    iosurface::Props m{};
+    m.width = 1170;
+    m.height = 659;
+    m.pixel_format = 0x62336138;  // 'b3a8'
+    m.plane_count = 2;
+    m.planes[0] = {1170, 659, 0, 0, 0, 4, 1, 1};
+    m.planes[1] = {1170, 659, 0, 0, 0, 1, 1, 1};
+    check(iosurface::layout(m) && m.planes[0].bytes_per_row == 4736 &&
+              m.planes[1].bytes_per_row == 1216 &&
+              m.planes[0].size == 3149248 &&
+              m.planes[1].base == 3149248 &&
+              m.planes[1].offset == 3149248 &&
+              m.planes[1].size == 829568 &&
+              m.alloc_size == vm::round_up(3978816),
+          "64B host alignment with 256B/tile+64B tail pads 'b3a8' 1170x659 planes to exact req.size");
+    gpu::g_plane_layout = {64, 64, 0, 0};
+  }
+  {
+    // Plain fallback must preserve unrounded omitted plane sizes for tightly sized explicit-stride
+    // surfaces (96x1 'b3a8', strides 384/96, offsets 0/384, alloc_size 480).
+    gpu::g_rows = 64;
+    gpu::g_plane_layout = {64, 64, 0, 0};
+    iosurface::Props t{};
+    t.width = 96;
+    t.height = 1;
+    t.pixel_format = 0x62336138;  // 'b3a8'
+    t.alloc_size = 480;
+    t.plane_count = 2;
+    t.planes[0] = {96, 1, 0, 384, 0, 4, 1, 1};
+    t.planes[0].has_offset = true;
+    t.planes[1] = {96, 1, 384, 96, 0, 1, 1, 1};
+    t.planes[1].has_offset = true;
+    check(iosurface::layout(t) && t.planes[0].size == 384 && t.planes[1].size == 96 &&
+              t.alloc_size == vm::round_up(480),
+          "plain fallback preserves unrounded plane sizes for tight explicit-stride 'b3a8' 96x1");
+  }
+  {
     // has_base = false with explicit offset = top_lead recovers base = 0 and fits tightly in alloc_size.
     iosurface::Props p{};
     p.width = 64;
@@ -1172,6 +1275,13 @@ int main() {
       return static_cast<uint32_t>(iosurface::trap(9, a));
     };
     if (state) {
+      auto read_st_word = [&](uint64_t off) {
+        uint32_t w = 0;
+        memcpy(&w, reinterpret_cast<const uint8_t*>(state + off), 4);
+        return w;
+      };
+      check(read_st_word(0x20) == 1 && read_st_word(0x28) == 8,
+            "fresh surface exposes empty dict size before any bulk write");
       const auto* at = reinterpret_cast<const uint8_t*>(state + 0x34);  // where clients read them
       check(set(1, 0x4000 | 0x8) == 0 && at[100] == 1 && at[56] == 1, "attachments set on a surface are in its state page");
       check(take(id, 0x4000) == 0 && at[100] == 0 && at[56] == 1, "one taken away is zero again, the other stays");
@@ -1187,6 +1297,28 @@ int main() {
       check(matrix() == 0 && set(6, 0x20) == 0 && matrix() == 6 && take(id, 0x20) == 0 && matrix() == 0,
             "hold() tells the Y'CbCr matrix the surface names");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
+
+      // iOS 18's clients: 0x74 bytes at 0x30 of the state page, in a request of 0x90.
+      {
+        identity::g_older = true;
+        const auto* at18 = reinterpret_cast<const uint8_t*>(state + 0x30);
+        auto set18 = [&](uint8_t value, uint64_t changed, uint64_t have = 0x74, size_t size = 0x90) {
+          std::string arg(size, '\0');
+          memset(arg.data(), value, 0x74);
+          memcpy(arg.data() + 0x78, &have, 8);
+          memcpy(arg.data() + 0x80, &changed, 8);
+          memcpy(arg.data() + 0x88, &id, 4);
+          return iosurface::method(27, {}, arg, nullptr, out, none);
+        };
+        check(set18(1, 0x4000 | 0x8) == 0 && at18[100] == 1 && at18[56] == 1,
+              "iOS 18: attachments set on a surface are where its clients read them");
+        check(take(id, 0x4000) == 0 && at18[100] == 0 && at18[56] == 1, "iOS 18: one taken away is zero again");
+        check(set18(6, 0x20) == 0 && matrix() == 6, "iOS 18: hold() tells the Y'CbCr matrix");
+        check(set18(7, 0x3fffff) == 0 && read_st_word(0x30 + 0x74) == 0, "iOS 18: nothing is written past its attachments");
+        check(set18(1, 0x8, 0x75) != 0 && set18(1, 0x8, 0x74, 0x8c) != 0, "iOS 18: too many bytes or a short request is refused");
+        check(take(id, 0x3fffff) == 0 && at18[56] == 0 && at18[58] == 0, "iOS 18: all of them taken away");
+        identity::g_older = false;
+      }
 
       // Trap 8 (remove bridged values) clears the CoreVideo color tags (bytes 58..60, mask 0xe0)
       // while leaving neighboring bulk fields (56, 61..63, 92..99, 100) intact.
@@ -1238,10 +1370,34 @@ int main() {
         return w;
       };
 
+      {
+        std::string create;
+        push_u32(create, 0xd3u);
+        push_u32(create, 0x81000001u);
+        push_str_tok(create, 8, false, "kMetalRegistryID");
+        push_u32(create, 0x84000040u);
+        push_u32(create, 0x1234u);
+        push_u32(create, 1u);
+        std::vector<uint8_t> data;
+        check(iosurface::method(0, {}, create, &p, out, data) == 0 && data.size() >= 0x1c,
+              "make shared texture token");
+        uint32_t token = 0;
+        if (data.size() >= 0x1c) memcpy(&token, data.data() + 0x18, 4);
+        check(kv_get(token, "CreationProperties", data) == 0 && data.size() == 12 + create.size() &&
+                  memcmp(data.data() + 12, create.data(), create.size()) == 0, "creation dictionary survives lookup");
+        check(kv_get(token, "kMetalRegistryID", data) == 0 && data.size() == 28, "64-bit registry ID survives lookup");
+        const bool retained = iosurface::retain_texture_token(token, true);
+        check(retained, "local texture token retained");
+        iosurface::unhold(token);
+        check(!iosurface::retain_texture_token(token, false), "texture token without a client is refused");
+        check(gpu::last_gone != token, "export holds token while reply is pending");
+        if (retained) iosurface::release_texture_token(token);
+        check(gpu::last_gone == token, "last export hold retires texture name");
+      }
       // Single-key set_value ([value, key]) and bulk attachment coexist cleanly.
       check(set(3, 0x4000) == 0 && at[100] == 3, "bulk attachment still active before KV writes");
-      check(st_word(0x20) == 3 && st_word(0x28) == 8,
-            "bulk attachment exposes empty dict size so IOSurfaceCopyAllValues does not return NULL");
+      check(st_word(0x20) == 1 && st_word(0x28) == 8,
+            "fresh/bulk-only surface exposes empty dict size so IOSurfaceCopyAllValues does not return NULL");
       {
         std::vector<uint8_t> empty_dict;
         uint32_t emagic = 0, edef = 0;
@@ -1334,7 +1490,8 @@ int main() {
                     std::string::npos,
             "SharedB stays intact after removing SharedA");
       check(kv_get(id, "", reply) == 0 && reply.size() > 20, "selector 10 empty key returns all attachments dict");
-      check(kv_remove(id, "", reply) == 0 && st_word(0x28) == 0, "selector 11 empty key clears all and zeros size");
+      check(kv_remove(id, "", reply) == 0 && st_word(0x28) == 8,
+            "selector 11 empty key clears all and keeps 8B empty dict size");
       // Leave one key present before trap(5) so rmdir(g_shm_dir) verifies drop_global unlinks ios-<id>-kv.
       check(iosurface::method(9, {}, set1, nullptr, out, reply) == 0 && at[100] == 3,
             "KV re-set before release leaves bulk attachment intact");
@@ -1343,6 +1500,57 @@ int main() {
 
       const uint64_t a[6] = {id};
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
+    }
+
+    // The Metal bundle creates a 4 KiB surface with no dimensions as a shared event token.
+    {
+      iosurface::Props p{};
+      p.bytes_per_element = 1;
+      p.alloc_size = 4096;
+      std::vector<uint64_t> out(1);
+      std::vector<uint8_t> made, looked;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create a Metal shared event token");
+      if (made.size() >= 0x1c) {
+        uint32_t id = 0;
+        memcpy(&id, made.data() + 0x18, 4);
+        const uint64_t in[] = {1, 22, 3}, rel[6] = {id};
+        uint64_t status[1] = {}, imported[2] = {};
+        auto publish = [&] { return iosurface::event_token(id, true, in, status); };
+        auto take = [&] { return iosurface::event_token(id, false, in, imported); };
+        constexpr auto not_ready = static_cast<int32_t>(0xe00002d8);
+        constexpr auto exclusive = static_cast<int32_t>(0xe00002c5);
+        check(take() == not_ready, "an unbound token names no event");
+        gpu::g_refuse_event = true;
+        check(publish() == 0 && status[0] != 0 && !iosurface::event_name(id) &&
+                  gpu::g_unnamed == std::vector<uint64_t>{1},
+              "a refused export gives back its name and can be retried");
+        gpu::g_refuse_event = false;
+        gpu::g_during_export = [&] {
+          check(take() == not_ready && !iosurface::event_name(id), "an export in flight is not visible");
+          check(publish() == exclusive, "an export in flight owns the token");
+        };
+        check(publish() == 0 && !status[0], "retry the export after refusal");
+        gpu::g_during_export = {};
+        const uint64_t name = iosurface::event_name(id);
+        check(name && publish() == exclusive && iosurface::event_name(id) == name,
+              "a second export cannot replace an event");
+        check(!take() && !imported[0] && imported[1] == 100 + name, "import the named event and its value");
+        ipc::g_next_port = 13;
+        check(iosurface::method(35, {id}, "", nullptr, out, looked) == 0 && out[0] == 13,
+              "make the token's Mach port");
+        ipc::g_next_port = 0;
+        check(!iosurface::trap(5, rel) && iosurface::event_name(id) == name,
+              "the port keeps the event alive without a mapping");
+        check(take() == static_cast<int32_t>(0xe00002f0), "a surface ID alone cannot import an event");
+        check(!iosurface::method(4, {id}, "", nullptr, out, looked) && !take(),
+              "a new local reference can import the event");
+        iosurface::port_gone(id);
+        check(iosurface::event_name(id) == name, "a mapping keeps the event alive after the port");
+        check(!iosurface::trap(5, rel) && !iosurface::event_name(id) && gpu::g_unnamed.back() == name &&
+                  gpu::g_unnamed.size() == gpu::g_event,
+              "only the last reference gives the name back");
+      }
     }
 
     // method(35) failing to allocate a port must not leak a global surface reference.
@@ -1575,9 +1783,9 @@ int main() {
               "KV round-trip remove_all_values clears store");
         uint32_t attach_sz = 0;
         if (st) memcpy(&attach_sz, reinterpret_cast<const uint8_t*>(st + 0x28), 4);
-        check(attach_sz == 0 && iosurface::method(10, {}, make_key_arg(rid, ""), nullptr, out, rep) == 0 &&
+        check(attach_sz == 8 && iosurface::method(10, {}, make_key_arg(rid, ""), nullptr, out, rep) == 0 &&
                   rep.size() == 20,
-              "KV round-trip remove_all_values leaves empty dict and zero size");
+              "KV round-trip remove_all_values leaves empty dict and 8B size");
 
         const uint32_t bogus = rid + 9999;
         constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);

@@ -4,7 +4,11 @@ package dev.idroid.panel;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.provider.Settings;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -37,12 +41,63 @@ import java.util.List;
 @SuppressWarnings("deprecation")  // PhoneStateListener: the one listener of every Android version
 final class CellularLink {
     static final int MAGIC = 0x4c434449;  // 'IDCL'
+    static final int AIRPLANE_MAGIC = 0x50414449;  // 'IDAP'
     static final int REQUEST = 42;        // Activity.requestPermissions' code
     private static final String KEY = "cellular-status";  // the "panel" preferences' key
     private static final int SIMS = 2;
     private static final long SETTLE_MS = 200;
 
     private static CellularLink running;
+    private static BroadcastReceiver airplaneReceiver;
+    private static Context airplaneContext;
+
+    static boolean isAirplaneModeOn(Context c) {
+        try {
+            return Settings.Global.getInt(c.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static void publishAirplaneMode(Context c, boolean on) {
+        ByteBuffer pkt = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        pkt.putInt(AIRPLANE_MAGIC).putInt(on ? 1 : 0);
+        BatteryLink.post(c.getApplicationContext(), pkt.array());
+    }
+
+    static void startAirplaneMonitor(Context c) {
+        if (!Device.current(c).iphone()) return;
+        Context app = c.getApplicationContext();
+        publishAirplaneMode(app, isAirplaneModeOn(app));
+        if (airplaneReceiver != null) return;
+        BroadcastReceiver r = new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                if (!Intent.ACTION_AIRPLANE_MODE_CHANGED.equals(intent.getAction())) return;
+                boolean on = intent.getBooleanExtra("state", isAirplaneModeOn(app));
+                publishAirplaneMode(app, on);
+                if (running != null) running.changed();
+            }
+        };
+        IntentFilter f = new IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+            else app.registerReceiver(r, f);
+            airplaneReceiver = r;
+            airplaneContext = app;
+        } catch (RuntimeException e) {
+            android.util.Log.w("iDroid", "Airplane mode receiver registration failed", e);
+        }
+    }
+
+    static void stopAirplaneMonitor() {
+        if (airplaneReceiver != null && airplaneContext != null) {
+            try { airplaneContext.unregisterReceiver(airplaneReceiver); } catch (RuntimeException ignored) {}
+        }
+        airplaneReceiver = null;
+        airplaneContext = null;
+    }
+    /** The latest window to want the SIM cards (stopFor): one closing after it must not stop them. */
+    private static java.lang.ref.WeakReference<Context> owner;
 
     private final Context app;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -53,6 +108,7 @@ final class CellularLink {
     private boolean networkRegistered;
     private boolean subscriptionsRegistered;
     private List<Sim> sims;      // null: not read yet
+    private Network defaultNetwork;
     private boolean mobileData;  // Android's Internet connection is a SIM card's
 
     private final SubscriptionManager.OnSubscriptionsChangedListener subscriptionListener =
@@ -65,12 +121,17 @@ final class CellularLink {
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            if (running != CellularLink.this) return;
+            defaultNetwork = network;
             mobileData = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
             changed();
         }
 
         @Override
         public void onLost(Network network) {
+            if (running != CellularLink.this) return;
+            if (defaultNetwork != null && !defaultNetwork.equals(network)) return;
+            defaultNetwork = null;
             mobileData = false;
             changed();
         }
@@ -147,7 +208,7 @@ final class CellularLink {
     }
 
     static boolean supported(Context c) {
-        return Device.current(c) == Device.PHONE
+        return Device.current(c).iphone()
                 && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
     }
 
@@ -173,7 +234,14 @@ final class CellularLink {
     }
 
     static void start(Context c) {
-        if (running != null || !optedIn(c)) return;
+        if (!optedIn(c)) {
+            // Not for this window's system (an iPad or Mac switched to from the iPhone, whose
+            // window may still be listening: DesktopWindow.openAs), nor turned on.
+            stop();
+            return;
+        }
+        owner = new java.lang.ref.WeakReference<>(c);
+        if (running != null) return;
         if (!granted(c)) {
             clear(c);  // the permission was taken back
             return;
@@ -194,8 +262,19 @@ final class CellularLink {
         }
     }
 
+    /**
+     * At a window's onStop: stops listening unless a newer window wants the SIM cards (a system
+     * switched to in a desktop window opens before the old window stops: DesktopWindow.openAs).
+     */
+    static void stopFor(Context c) {
+        Context o = owner == null ? null : owner.get();
+        if (o != null && o != c) return;
+        stop();
+    }
+
     /** Stops listening. iOS keeps what it has, for when iDroid is in front again. */
     static void stop() {
+        owner = null;
         CellularLink link = running;
         if (link == null) return;
         running = null;
@@ -210,6 +289,8 @@ final class CellularLink {
             try { link.subscriptions.removeOnSubscriptionsChangedListener(link.subscriptionListener); }
             catch (RuntimeException ignored) { }
         }
+        link.defaultNetwork = null;
+        link.mobileData = false;
         link.drop(link.sims);
         link.sims = null;
     }
@@ -271,6 +352,10 @@ final class CellularLink {
         ByteBuffer b = record();
         // iOS names the network of the SIM card its data goes over, and none on Wi-Fi.
         int data = mobileData ? SubscriptionManager.getDefaultDataSubscriptionId() : -1;
+        if (isAirplaneModeOn(app)) {
+            BatteryLink.post(app, b.array());
+            return;
+        }
         for (Sim sim : sims) {
             if (sim.service == null) return;  // not all known yet
             int status = sim.status();
