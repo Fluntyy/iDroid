@@ -39,7 +39,7 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
  /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): 10 seconds. Once the device
  /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
  /// the block-maker thread frees everything it keeps idle, the further staging regions and the
-@@ -260,20 +266,22 @@ pub(crate) enum Due {
+@@ -340,25 +346,27 @@ pub(crate) enum Due {
      Now,
      /// Not before this host time.
      At(u64),
@@ -56,9 +56,14 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 +/// [`IDLE_EVENTS`] of the device's events have passed since, or once [`IDLE_MAX_AGE_NANOS`] of
 +/// host time has passed regardless of events.
  pub(crate) fn idle_due(since: Stamp, now: Stamp) -> Due {
+     idle_due_with(since, now, IDLE_EVENTS)
+ }
+ 
+ /// Like [`idle_due`], with an explicit event threshold from [`PoolSizing::idle_events`].
+ pub(crate) fn idle_due_with(since: Stamp, now: Stamp, idle_events: u64) -> Due {
      let at = since.at.saturating_add(IDLE_AGE_NANOS);
 +    let max_at = since.at.saturating_add(IDLE_MAX_AGE_NANOS);
-     let events = since.events.saturating_add(IDLE_EVENTS);
+     let events = since.events.saturating_add(idle_events);
      if now.at < at {
          Due::At(at)
 -    } else if now.events < events {
